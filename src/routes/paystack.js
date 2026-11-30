@@ -23,8 +23,11 @@ import {
   toSubunit,
   newReference,
 } from "../lib/paystack.js";
-
-const PAYMENT_UNAVAILABLE = "Payments are temporarily unavailable. Please try again later.";
+import {
+  PAYMENT_UNAVAILABLE,
+  createCheckoutHelpers,
+  getCheckoutCurrency,
+} from "../lib/checkout.js";
 
 // Decide what a verified Paystack transaction means for our payment row and
 // grant credits when it's a matching success. Shared by /verify and /webhook.
@@ -81,41 +84,11 @@ export function createPaystackRouter({
 }) {
   const router = express.Router();
 
-  // Signed-in buyer from the Supabase access token (never from the body)
-  async function requireBuyer(req, res, next) {
-    try {
-      const token = getBearerToken(req);
-      const user = token ? await verifySupabaseUser(token) : null;
-      if (!user) {
-        return res.status(401).json({ error: "Please sign in again." });
-      }
-
-      const { data: profile } = await supabase
-        .from("user_profiles")
-        .select("id")
-        .eq("user_id", user.id)
-        .maybeSingle();
-
-      if (!profile) {
-        return res.status(404).json({ error: "User profile not found" });
-      }
-
-      req.buyer = { user, profileId: profile.id };
-      next();
-    } catch (err) {
-      console.error("Paystack auth error:", err);
-      res.status(500).json({ error: "Authentication failed" });
-    }
-  }
-
-  async function getBalance(profileId) {
-    const { data } = await supabase
-      .from("credits")
-      .select("balance")
-      .eq("user_id", profileId)
-      .maybeSingle();
-    return data?.balance ?? null;
-  }
+  const { requireBuyer, getBalance } = createCheckoutHelpers({
+    supabase,
+    verifySupabaseUser,
+    getBearerToken,
+  });
 
   // ------------------------------------------
   // POST /initialize  { package_id }
@@ -154,7 +127,7 @@ export function createPaystackRouter({
         return res.status(404).json({ error: "Credit package not found" });
       }
 
-      const currency = (process.env.PAYSTACK_CURRENCY || "USD").toUpperCase();
+      const currency = getCheckoutCurrency();
       const amount = toSubunit(pkg.price_usd);
       const credits = Number(pkg.credits || 0);
       const bonus = Number(pkg.bonus_credits || 0);
@@ -172,6 +145,7 @@ export function createPaystackRouter({
       const { data: row, error: insertError } = await supabase
         .from("payment_transactions")
         .insert({
+          provider: "paystack",
           reference,
           user_profile_id: profileId,
           auth_user_id: user.id,

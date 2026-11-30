@@ -5,6 +5,8 @@ import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
 import paymentsRouter from "./src/routes/payments.js";
 import { createPaystackRouter } from "./src/routes/paystack.js";
+import { createFlutterwaveRouter } from "./src/routes/flutterwave.js";
+import { getActiveProvider } from "./src/lib/checkout.js";
 import { createAuth, rateLimit, orFilterLike } from "./src/auth.js";
 import { sendNewMessageEmail } from "./src/services/emailService.js";
 // ✅ Add this:
@@ -6050,20 +6052,37 @@ app.delete("/admin/states/:id", async (req, res) => {
 });
 
 // ==========================
-// PAYSTACK ROUTES (credit purchases)
+// CREDIT PURCHASE ROUTES (Paystack / Flutterwave)
 // ==========================
+// PAYMENT_PROVIDER picks which gateway new checkouts use; the site asks here.
+app.get("/payments/checkout/provider", (_req, res) => {
+  res.json({ provider: getActiveProvider() });
+});
+
+// 20 checkout starts per 10 minutes per IP (shared by both gateways)
+const checkoutLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  key: (req) => `checkout-init|${req.ip}`,
+});
+
 app.use(
   "/payments/paystack",
   createPaystackRouter({
     supabase,
     verifySupabaseUser,
     getBearerToken,
-    // 20 checkout starts per 10 minutes per IP
-    initializeLimiter: rateLimit({
-      windowMs: 10 * 60 * 1000,
-      max: 20,
-      key: (req) => `paystack-init|${req.ip}`,
-    }),
+    initializeLimiter: checkoutLimiter,
+  }),
+);
+
+app.use(
+  "/payments/flutterwave",
+  createFlutterwaveRouter({
+    supabase,
+    verifySupabaseUser,
+    getBearerToken,
+    initializeLimiter: checkoutLimiter,
   }),
 );
 
