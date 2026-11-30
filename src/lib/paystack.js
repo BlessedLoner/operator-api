@@ -7,7 +7,7 @@
 // - Webhooks are signed with HMAC-SHA512 of the raw body using the
 //   secret key, sent in the x-paystack-signature header.
 //
-// Unlike src/lib/stripe.js this never throws at import time, so the
+// This never throws at import time, so the
 // whole API keeps running if the key is not configured yet.
 
 import crypto from "crypto";

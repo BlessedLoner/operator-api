@@ -3,7 +3,6 @@ import cors from "cors";
 import bcrypt from "bcrypt";
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
-import paymentsRouter from "./src/routes/payments.js";
 import { createPaystackRouter } from "./src/routes/paystack.js";
 import { createFlutterwaveRouter } from "./src/routes/flutterwave.js";
 import { getActiveProvider } from "./src/lib/checkout.js";
@@ -45,8 +44,6 @@ app.use(
   }),
 );
 
-// ✅ Stripe webhook MUST use raw body BEFORE json parser
-app.use("/payments/webhook", express.raw({ type: "application/json" }));
 // ✅ Paystack signs the raw body too (HMAC-SHA512), so keep it raw
 app.use(
   "/payments/paystack/webhook",
@@ -6086,10 +6083,6 @@ app.use(
   }),
 );
 
-// ==========================
-// STRIPE ROUTES
-// ==========================
-app.use("/payments", paymentsRouter);
 
 // ==========================
 // START SERVER (LAST)
