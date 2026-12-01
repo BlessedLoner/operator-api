@@ -133,6 +133,15 @@ export function createFlutterwaveRouter({
         return res.status(500).json({ error: PAYMENT_UNAVAILABLE });
       }
 
+      // Name shown at the top of the payment window: the member's own
+      // StripPals username, so Flutterwave doesn't fill in a name of its own.
+      const { data: profileRow } = await supabase
+        .from("user_profiles")
+        .select("display_name")
+        .eq("id", profileId)
+        .maybeSingle();
+      const customerName = profileRow?.display_name?.trim() || undefined;
+
       // Everything the popup needs. The public key is meant to be public.
       return res.json({
         provider: "flutterwave",
@@ -143,7 +152,7 @@ export function createFlutterwaveRouter({
           amount: amountSubunit / 100,
           currency,
           payment_options: "card",
-          customer: { email: user.email },
+          customer: { email: user.email, name: customerName },
           // Neutral wording shown in the payment window
           customizations: {
             title: process.env.CHECKOUT_TITLE || "StripPals",
