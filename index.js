@@ -2071,6 +2071,68 @@ app.post("/operator/report-user", async (req, res) => {
 });
 
 // ==========================
+// OPERATOR REPORTS A FELLOW OPERATOR'S MESSAGE
+// ==========================
+// The reported operator and the message text are read from the database,
+// never from the request, so nobody can be framed. Operators can't
+// report their own messages, and each operator can report a message once.
+app.post("/operator/report-message", async (req, res) => {
+  try {
+    const { message_id } = req.body || {};
+    const reason = String(req.body?.reason || "").trim().slice(0, 1000);
+
+    if (!message_id) {
+      return res.status(400).json({ error: "Missing message_id" });
+    }
+    if (reason.length < 5) {
+      return res
+        .status(400)
+        .json({ error: "Please describe the problem (at least 5 characters)." });
+    }
+
+    const { data: message, error: msgError } = await supabase
+      .from("messages")
+      .select("id, conversation_id, operator_id, content, image_url, sender_type")
+      .eq("id", message_id)
+      .maybeSingle();
+
+    if (msgError) throw msgError;
+    if (!message || message.sender_type === "real_user" || !message.operator_id) {
+      return res
+        .status(400)
+        .json({ error: "Only messages sent by an operator can be reported." });
+    }
+    if (message.operator_id === req.operator.id) {
+      return res.status(400).json({ error: "You can't report your own message." });
+    }
+
+    const { error: insertError } = await supabase.from("operator_reports").insert({
+      reporter_operator_id: req.operator.id,
+      reported_operator_id: message.operator_id,
+      message_id: message.id,
+      conversation_id: message.conversation_id,
+      message_content:
+        message.content || (message.image_url ? `[Photo] ${message.image_url}` : null),
+      reason,
+    });
+
+    if (insertError) {
+      if (insertError.code === "23505") {
+        return res
+          .status(409)
+          .json({ error: "You've already reported this message." });
+      }
+      throw insertError;
+    }
+
+    return res.json({ success: true });
+  } catch (err) {
+    console.error("Report message error:", err);
+    return res.status(500).json({ error: "Could not send the report" });
+  }
+});
+
+// ==========================
 // LOGBOOK & PRIVATE PHOTOS ENDPOINTS
 // ==========================
 
@@ -4215,16 +4277,84 @@ app.post("/manager/security-alerts/:type/:id/review", adminOnly, async (req, res
           : null;
     if (!table) return res.status(400).json({ error: "Invalid type" });
 
-    // Same fields the manager app used to write directly
-    const { error } = await supabase
-      .from(table)
-      .update({ reviewed: true, reviewed_at: new Date().toISOString() })
-      .eq("id", id);
+    // Flagged messages are listed by `reviewed`, violations by `resolved`
+    // (see /manager/security-alerts), so each table gets the field its
+    // list filters on; otherwise a resolved violation never disappears.
+    const update =
+      table === "flagged_messages"
+        ? { reviewed: true, reviewed_at: new Date().toISOString() }
+        : { resolved: true };
+
+    const { error } = await supabase.from(table).update(update).eq("id", id);
 
     if (error) throw error;
     res.json({ success: true });
   } catch (err) {
     console.error("Review alert error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================
+// MANAGER: operators' reports about other operators' messages
+// ==========================
+app.get("/manager/operator-reports", adminOnly, async (req, res) => {
+  try {
+    const status = req.query.status === "resolved" ? "resolved" : "pending";
+
+    const { data: reports, error, count } = await supabase
+      .from("operator_reports")
+      .select("*", { count: "exact" })
+      .eq("status", status)
+      .order("created_at", { ascending: false })
+      .limit(100);
+
+    if (error) throw error;
+
+    // Look up both operators' names in one query (never password hashes)
+    const ids = [
+      ...new Set(
+        (reports || []).flatMap((r) => [
+          r.reporter_operator_id,
+          r.reported_operator_id,
+        ]),
+      ),
+    ];
+    const byId = new Map();
+    if (ids.length) {
+      const { data: operators, error: opError } = await supabase
+        .from("operator_accounts")
+        .select("id, username, full_name, email")
+        .in("id", ids);
+      if (opError) throw opError;
+      (operators || []).forEach((o) => byId.set(o.id, o));
+    }
+
+    res.json({
+      reports: (reports || []).map((r) => ({
+        ...r,
+        reporter: byId.get(r.reporter_operator_id) || null,
+        reported: byId.get(r.reported_operator_id) || null,
+      })),
+      total: count || 0,
+    });
+  } catch (err) {
+    console.error("Operator reports error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/manager/operator-reports/:id/resolve", adminOnly, async (req, res) => {
+  try {
+    const { error } = await supabase
+      .from("operator_reports")
+      .update({ status: "resolved", resolved_at: new Date().toISOString() })
+      .eq("id", req.params.id);
+
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Resolve operator report error:", err);
     res.status(500).json({ error: err.message });
   }
 });
