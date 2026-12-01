@@ -2021,6 +2021,56 @@ app.post("/operator/force-clear-lock", async (req, res) => {
 });
 
 // ==========================
+// OPERATOR REPORTS A MEMBER
+// ==========================
+// Saved as a flagged message (detection_type "operator_report") so it
+// shows on the manager app's Security Alerts page for review. The member
+// is taken from the conversation, and the operator from their token.
+app.post("/operator/report-user", async (req, res) => {
+  try {
+    const { conversation_id } = req.body || {};
+    const reason = String(req.body?.reason || "").trim().slice(0, 1000);
+
+    if (!conversation_id) {
+      return res.status(400).json({ error: "Missing conversation_id" });
+    }
+    if (reason.length < 5) {
+      return res
+        .status(400)
+        .json({ error: "Please describe the problem (at least 5 characters)." });
+    }
+
+    const { data: conversation, error: convError } = await supabase
+      .from("conversations")
+      .select("id, user_id")
+      .eq("id", conversation_id)
+      .maybeSingle();
+
+    if (convError) throw convError;
+    if (!conversation) {
+      return res.status(404).json({ error: "Conversation not found" });
+    }
+
+    const { error: insertError } = await supabase.from("flagged_messages").insert({
+      conversation_id: conversation.id,
+      user_id: conversation.user_id,
+      original_content: reason,
+      masked_content: `Reported by operator ${req.operator.username}`,
+      detection_type: "operator_report",
+      detected_at: new Date().toISOString(),
+      reviewed: false,
+    });
+
+    if (insertError) throw insertError;
+
+    return res.json({ success: true });
+  } catch (err) {
+    console.error("Operator report error:", err);
+    return res.status(500).json({ error: "Could not send the report" });
+  }
+});
+
+// ==========================
 // LOGBOOK & PRIVATE PHOTOS ENDPOINTS
 // ==========================
 
