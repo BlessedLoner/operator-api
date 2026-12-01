@@ -299,6 +299,45 @@ app.get("/admin/users", async (req, res) => {
   }
 });
 
+// Suspend / unsuspend a member (site admins only, via the /admin guard).
+// Browsers can't change user_profiles.role themselves (blocked by a
+// database trigger), so the admin page calls this instead. Only "user" and
+// "suspended" are accepted, so this can never be used to create an admin.
+app.post("/admin/users/:profileId/status", async (req, res) => {
+  try {
+    const { profileId } = req.params;
+    const { status } = req.body || {};
+
+    if (!["user", "suspended"].includes(status)) {
+      return res.status(400).json({ error: "Status must be 'user' or 'suspended'" });
+    }
+
+    const { data: target, error: findError } = await supabase
+      .from("user_profiles")
+      .select("id, role")
+      .eq("id", profileId)
+      .maybeSingle();
+
+    if (findError) throw findError;
+    if (!target) return res.status(404).json({ error: "User not found" });
+    if (target.role === "admin") {
+      return res.status(403).json({ error: "Admins can't be suspended here" });
+    }
+
+    const { error: updateError } = await supabase
+      .from("user_profiles")
+      .update({ role: status })
+      .eq("id", profileId);
+
+    if (updateError) throw updateError;
+
+    return res.json({ success: true, role: status });
+  } catch (err) {
+    console.error("Admin user status error:", err);
+    return res.status(500).json({ error: "Could not update the user" });
+  }
+});
+
 // Requires either an admin manager session or the CRON_SECRET header.
 const requireShuffleAccess = async (req, res, next) => {
   const cronSecret = process.env.CRON_SECRET;
@@ -3235,127 +3274,199 @@ async function populateStoppedQueue() {
 }
 
 // ==========================
+// MANAGER PAGING HELPERS
+// ==========================
+// PostgREST returns at most 1,000 rows per request. Manager totals use
+// { count: "exact", head: true }; lists/aggregations that really need every
+// row page through with .range() using a stable .order().
+const MANAGER_PAGE_SIZE = 1000;
+const MANAGER_ID_CHUNK = 200; // keeps .in() URLs well under the length limit
+
+// build() must return a fresh query (with a stable .order()) on every call
+async function fetchAllPages(build) {
+  const rows = [];
+  for (let from = 0; ; from += MANAGER_PAGE_SIZE) {
+    const { data, error } = await build().range(
+      from,
+      from + MANAGER_PAGE_SIZE - 1,
+    );
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < MANAGER_PAGE_SIZE) break;
+  }
+  return rows;
+}
+
+function chunkIds(ids, size = MANAGER_ID_CHUNK) {
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += size) chunks.push(ids.slice(i, i + size));
+  return chunks;
+}
+
+// All rows whose `column` is in `ids`, chunked and paged.
+// build(chunk) must return a fresh, ordered query for that chunk.
+async function fetchAllByIds(ids, build) {
+  const rows = [];
+  for (const chunk of chunkIds([...new Set(ids.filter(Boolean))])) {
+    rows.push(...(await fetchAllPages(() => build(chunk))));
+  }
+  return rows;
+}
+
+// Exact row count without downloading rows
+async function countRows(build) {
+  const { count, error } = await build();
+  if (error) throw error;
+  return count || 0;
+}
+
+// ==========================
 // SIMPLIFIED MANAGER API ENDPOINTS
 // ==========================
 app.get("/manager/analytics", async (req, res) => {
   try {
-    const { country = "all", days = 30 } = req.query;
+    const { country = "all" } = req.query;
+    // "custom" or garbage used to produce an Invalid Date and a 500
+    const days = Math.min(366, Math.max(1, parseInt(req.query.days) || 30));
 
     console.log("📊 Analytics request:", { country, days });
 
     const startDate = new Date();
-    startDate.setDate(startDate.getDate() - parseInt(days));
+    startDate.setDate(startDate.getDate() - days);
+    const startIso = startDate.toISOString();
 
-    // First, get all user IDs for the selected country (if country is not "all")
-    let userIds = [];
+    const emptyResponse = {
+      totals: {
+        sent: 0,
+        reported: 0,
+        responseRatio: 0,
+        userMessages: 0,
+        responses: 0,
+      },
+      chart: { labels: [], sent: [], responses: [], reported: [] },
+    };
+
+    // Country filter: users of that country -> their conversations
+    let userIds = null;
+    let reporterIds = null;
+    let convChunks = [null]; // null = no conversation filter
     if (country && country !== "all") {
-      const { data: users } = await supabase
-        .from("user_profiles")
-        .select("id")
-        .eq("country", country);
+      const users = await fetchAllPages(() =>
+        supabase
+          .from("user_profiles")
+          .select("id, user_id")
+          .eq("country", country)
+          .order("id"),
+      );
+      userIds = users.map((u) => u.id);
+      // reports.reporter_profile_id holds either the profile id or auth id
+      reporterIds = new Set(users.flatMap((u) => [u.id, u.user_id]));
+      if (userIds.length === 0) return res.json(emptyResponse);
 
-      userIds = users?.map((u) => u.id) || [];
+      const convs = await fetchAllByIds(userIds, (chunk) =>
+        supabase
+          .from("conversations")
+          .select("id")
+          .in("user_id", chunk)
+          .order("id"),
+      );
+      const convIds = convs.map((c) => c.id);
+      if (convIds.length === 0) return res.json(emptyResponse);
+      convChunks = chunkIds(convIds);
+    }
 
-      if (userIds.length === 0) {
-        return res.json({
-          totals: {
-            sent: 0,
-            reported: 0,
-            responseRatio: 0,
-            userMessages: 0,
-            responses: 0,
-          },
-          chart: { labels: [], sent: [], responses: [], reported: [] },
+    const scoped = (query, chunk) => {
+      query = query.gte("created_at", startIso);
+      return chunk ? query.in("conversation_id", chunk) : query;
+    };
+
+    // Exact totals (summed over conversation chunks when filtering by country)
+    const countMessages = async (senderType) => {
+      let total = 0;
+      for (const chunk of convChunks) {
+        total += await countRows(() => {
+          let q = scoped(
+            supabase
+              .from("messages")
+              .select("id", { count: "exact", head: true }),
+            chunk,
+          );
+          return senderType ? q.eq("sender_type", senderType) : q;
         });
       }
-    }
+      return total;
+    };
 
-    // Build query for messages
-    let query = supabase
-      .from("messages")
-      .select(
-        `
-        id,
-        created_at,
-        sender_type,
-        conversation_id
-      `,
-      )
-      .gte("created_at", startDate.toISOString());
-
-    // Apply country filter by conversation user_id
-    if (country && country !== "all" && userIds.length > 0) {
-      const { data: conversationIds } = await supabase
-        .from("conversations")
-        .select("id")
-        .in("user_id", userIds);
-
-      const convIds = conversationIds?.map((c) => c.id) || [];
-
-      if (convIds.length > 0) {
-        query = query.in("conversation_id", convIds);
-      } else {
-        return res.json({
-          totals: {
-            sent: 0,
-            reported: 0,
-            responseRatio: 0,
-            userMessages: 0,
-            responses: 0,
-          },
-          chart: { labels: [], sent: [], responses: [], reported: [] },
-        });
-      }
-    }
-
-    const { data: messages, error } = await query;
-
-    if (error) {
-      console.error("Analytics error:", error);
-      return res.status(500).json({ error: error.message });
-    }
-
-    // Calculate totals
-    const totalSent = messages?.length || 0;
-    const userMessages =
-      messages?.filter((m) => m.sender_type === "real_user")?.length || 0;
-    const responses =
-      messages?.filter((m) => m.sender_type === "fictional")?.length || 0;
+    const [totalSent, userMessages, responses] = await Promise.all([
+      countMessages(null),
+      countMessages("real_user"),
+      countMessages("fictional"),
+    ]);
     const responseRatio =
       userMessages > 0 ? ((responses / userMessages) * 100).toFixed(1) : 0;
 
+    // Per-day chart needs every row in the window: page through them
+    const messages = [];
+    for (const chunk of convChunks) {
+      messages.push(
+        ...(await fetchAllPages(() =>
+          scoped(
+            supabase.from("messages").select("id, created_at, sender_type"),
+            chunk,
+          )
+            .order("created_at", { ascending: true })
+            .order("id", { ascending: true }),
+        )),
+      );
+    }
+
+    // Reports in the same window (was hard-coded to 0)
+    let reports = await fetchAllPages(() =>
+      supabase
+        .from("reports")
+        .select("id, reported_at, reporter_profile_id")
+        .gte("reported_at", startIso)
+        .order("reported_at", { ascending: true })
+        .order("id", { ascending: true }),
+    );
+    if (reporterIds) {
+      reports = reports.filter((r) => reporterIds.has(r.reporter_profile_id));
+    }
+
     // Prepare chart data by date
     const chartData = {};
-    messages?.forEach((msg) => {
-      const date = msg.created_at.split("T")[0];
+    const day = (date) => {
       if (!chartData[date]) {
-        chartData[date] = { sent: 0, responses: 0 };
+        chartData[date] = { sent: 0, responses: 0, reported: 0 };
       }
-      chartData[date].sent++;
-      if (msg.sender_type === "fictional") {
-        chartData[date].responses++;
-      }
+      return chartData[date];
+    };
+    messages.forEach((msg) => {
+      const bucket = day(msg.created_at.split("T")[0]);
+      bucket.sent++;
+      if (msg.sender_type === "fictional") bucket.responses++;
+    });
+    reports.forEach((r) => {
+      if (r.reported_at) day(r.reported_at.split("T")[0]).reported++;
     });
 
     const labels = Object.keys(chartData).sort();
-    const sentData = labels.map((d) => chartData[d].sent);
-    const responseData = labels.map((d) => chartData[d].responses);
 
     console.log(`✅ Found ${totalSent} messages for country: ${country}`);
 
     res.json({
       totals: {
         sent: totalSent,
-        reported: 0,
+        reported: reports.length,
         responseRatio: parseFloat(responseRatio),
         userMessages,
         responses,
       },
       chart: {
         labels,
-        sent: sentData,
-        responses: responseData,
-        reported: labels.map(() => 0),
+        sent: labels.map((d) => chartData[d].sent),
+        responses: labels.map((d) => chartData[d].responses),
+        reported: labels.map((d) => chartData[d].reported),
       },
     });
   } catch (err) {
@@ -3387,171 +3498,201 @@ app.get("/manager/conversations", async (req, res) => {
       operator_type,
     });
 
-    const from = (parseInt(page) - 1) * parseInt(limit);
-    const to = from + parseInt(limit) - 1;
+    const pageNum = Math.max(1, parseInt(page) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(limit) || 20));
+    const from = (pageNum - 1) * pageSize;
+    const to = from + pageSize - 1;
 
-    // ✅ STEP 1: First, get the conversation IDs that match all filters
-    let query = supabase
-      .from("conversations")
-      .select(
-        `
-        id,
-        created_at,
-        user_id,
-        fictional_profile_id
-      `,
-        { count: "exact" },
-      )
-      .order("created_at", { ascending: false });
+    // ✅ STEP 1: conversations matching the date filters
+    const conversationsQuery = (columns, options) => {
+      let query = supabase.from("conversations").select(columns, options);
+      if (startDate) {
+        const startDateTime = new Date(startDate);
+        startDateTime.setHours(0, 0, 0, 0);
+        query = query.gte("created_at", startDateTime.toISOString());
+      }
+      if (endDate) {
+        const endDateTime = new Date(endDate);
+        endDateTime.setHours(23, 59, 59, 999);
+        query = query.lte("created_at", endDateTime.toISOString());
+      }
+      return query
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false });
+    };
 
-    // Apply date filters
-    if (startDate) {
-      const startDateTime = new Date(startDate);
-      startDateTime.setHours(0, 0, 0, 0);
-      query = query.gte("created_at", startDateTime.toISOString());
-    }
+    const hasSearch = search && search.trim() !== "";
+    const needsInMemoryFilter =
+      (operator_type && operator_type !== "all") ||
+      (country && country !== "all") ||
+      hasSearch;
 
-    if (endDate) {
-      const endDateTime = new Date(endDate);
-      endDateTime.setHours(23, 59, 59, 999);
-      query = query.lte("created_at", endDateTime.toISOString());
-    }
-
-    // ✅ STEP 2: Get ALL matching conversations (with count)
-    const { data: allConversations, error, count } = await query;
-
-    if (error) {
-      console.error("Conversations error:", error);
-      return res.status(500).json({ error: error.message });
-    }
-
-    if (!allConversations || allConversations.length === 0) {
-      return res.json({
-        conversations: [],
-        total: 0,
-        page: parseInt(page),
-        totalPages: 0,
-      });
-    }
-
-    // ✅ STEP 3: Filter conversation IDs based on operator_type, country, search
-    let filteredIds = allConversations.map((c) => c.id);
-
-    // Get all users and fictionals for filtering
-    const userIds = [
-      ...new Set(allConversations.map((c) => c.user_id).filter(Boolean)),
-    ];
-    const fictionalIds = [
-      ...new Set(
-        allConversations.map((c) => c.fictional_profile_id).filter(Boolean),
-      ),
-    ];
-
+    let paginatedConversations;
+    let totalFiltered;
     let userMap = new Map();
     let fictionalMap = new Map();
 
-    if (userIds.length > 0) {
+    if (!needsInMemoryFilter) {
+      // ✅ Only date filters: exact count + DB paging (no 1,000-row cap)
+      const { data, error, count } = await conversationsQuery(
+        "id, created_at, user_id, fictional_profile_id",
+        { count: "exact" },
+      ).range(from, to);
+
+      if (error) {
+        console.error("Conversations error:", error);
+        return res.status(500).json({ error: error.message });
+      }
+      paginatedConversations = data || [];
+      totalFiltered = count || 0;
+    } else {
+      // ✅ STEP 2: every matching conversation, paged 1,000 at a time
+      const allConversations = await fetchAllPages(() =>
+        conversationsQuery("id, created_at, user_id, fictional_profile_id"),
+      );
+
+      // ✅ STEP 3: profiles needed for the country/search filters
+      if ((country && country !== "all") || hasSearch) {
+        const users = await fetchAllByIds(
+          allConversations.map((c) => c.user_id),
+          (chunk) =>
+            supabase
+              .from("user_profiles")
+              .select("id, display_name, email, country")
+              .in("id", chunk)
+              .order("id"),
+        );
+        users.forEach((u) => userMap.set(u.id, u));
+
+        const fictionals = await fetchAllByIds(
+          allConversations.map((c) => c.fictional_profile_id),
+          (chunk) =>
+            supabase
+              .from("fictional_profiles")
+              .select("id, display_name, country")
+              .in("id", chunk)
+              .order("id"),
+        );
+        fictionals.forEach((f) => fictionalMap.set(f.id, f));
+      }
+
+      // ✅ STEP 4: latest replying operator per conversation (type filter only)
+      const conversationOperatorMap = new Map();
+      const operatorTypeMap = new Map();
+      if (operator_type && operator_type !== "all") {
+        const replies = await fetchAllByIds(
+          allConversations.map((c) => c.id),
+          (chunk) =>
+            supabase
+              .from("messages")
+              .select("id, conversation_id, operator_id")
+              .in("conversation_id", chunk)
+              .eq("sender_type", "fictional")
+              .order("created_at", { ascending: false })
+              .order("id", { ascending: false }),
+        );
+        // Chunks are disjoint by conversation, so the first hit is the latest
+        replies.forEach((msg) => {
+          if (
+            msg.operator_id &&
+            !conversationOperatorMap.has(msg.conversation_id)
+          ) {
+            conversationOperatorMap.set(msg.conversation_id, msg.operator_id);
+          }
+        });
+
+        const operators = await fetchAllByIds(
+          [...conversationOperatorMap.values()],
+          (chunk) =>
+            supabase
+              .from("operator_accounts")
+              .select("id, operator_type")
+              .in("id", chunk)
+              .order("id"),
+        );
+        operators.forEach((o) => operatorTypeMap.set(o.id, o.operator_type));
+      }
+
+      // ✅ STEP 5: apply the filters
+      let filtered = allConversations;
+
+      if (operator_type && operator_type !== "all") {
+        filtered = filtered.filter((conv) => {
+          const opId = conversationOperatorMap.get(conv.id);
+          return opId ? operatorTypeMap.get(opId) === operator_type : false;
+        });
+      }
+
+      if (country && country !== "all") {
+        filtered = filtered.filter((conv) => {
+          const user = userMap.get(conv.user_id);
+          const fictional = fictionalMap.get(conv.fictional_profile_id);
+          return user?.country === country || fictional?.country === country;
+        });
+      }
+
+      if (hasSearch) {
+        const searchLower = search.toLowerCase();
+        filtered = filtered.filter((conv) => {
+          const user = userMap.get(conv.user_id);
+          const fictional = fictionalMap.get(conv.fictional_profile_id);
+          return (
+            user?.display_name?.toLowerCase().includes(searchLower) ||
+            user?.email?.toLowerCase().includes(searchLower) ||
+            fictional?.display_name?.toLowerCase().includes(searchLower)
+          );
+        });
+      }
+
+      // ✅ STEP 6: paginate (slice end is exclusive, so to + 1)
+      totalFiltered = filtered.length;
+      paginatedConversations = filtered.slice(from, to + 1);
+    }
+
+    const totalPages = Math.ceil(totalFiltered / pageSize);
+
+    if (paginatedConversations.length === 0) {
+      return res.json({
+        conversations: [],
+        total: totalFiltered,
+        page: pageNum,
+        totalPages,
+      });
+    }
+
+    // Full profiles for the rows on this page only
+    userMap = new Map();
+    fictionalMap = new Map();
+    const pageUserIds = [
+      ...new Set(paginatedConversations.map((c) => c.user_id).filter(Boolean)),
+    ];
+    const pageFictionalIds = [
+      ...new Set(
+        paginatedConversations
+          .map((c) => c.fictional_profile_id)
+          .filter(Boolean),
+      ),
+    ];
+    if (pageUserIds.length > 0) {
       const { data: users } = await supabase
         .from("user_profiles")
         .select("*")
-        .in("id", userIds);
+        .in("id", pageUserIds);
       users?.forEach((u) => userMap.set(u.id, u));
     }
-
-    if (fictionalIds.length > 0) {
+    if (pageFictionalIds.length > 0) {
       const { data: fictionals } = await supabase
         .from("fictional_profiles")
         .select("*")
-        .in("id", fictionalIds);
+        .in("id", pageFictionalIds);
       fictionals?.forEach((f) => fictionalMap.set(f.id, f));
     }
-
-    // ✅ STEP 4: Get operator type for each conversation
-    let conversationOperatorMap = new Map();
-    const convIds = allConversations.map((c) => c.id);
-
-    if (convIds.length > 0) {
-      const { data: messages } = await supabase
-        .from("messages")
-        .select("conversation_id, operator_id")
-        .in("conversation_id", convIds)
-        .eq("sender_type", "fictional")
-        .order("created_at", { ascending: false });
-
-      // Get the latest operator for each conversation
-      const seen = new Set();
-      messages?.forEach((msg) => {
-        if (!seen.has(msg.conversation_id) && msg.operator_id) {
-          seen.add(msg.conversation_id);
-          conversationOperatorMap.set(msg.conversation_id, msg.operator_id);
-        }
-      });
-    }
-
-    // Get operator types
-    const operatorIds = [...new Set(conversationOperatorMap.values())];
-    let operatorTypeMap = new Map();
-    if (operatorIds.length > 0) {
-      const { data: operators } = await supabase
-        .from("operator_accounts")
-        .select("id, operator_type")
-        .in("id", operatorIds);
-      operators?.forEach((o) => operatorTypeMap.set(o.id, o.operator_type));
-    }
-
-    // ✅ STEP 5: Apply filters to determine which conversation IDs to keep
-    let finalIds = allConversations.map((c) => c.id);
-
-    // Filter by operator_type
-    if (operator_type && operator_type !== "all") {
-      finalIds = finalIds.filter((id) => {
-        const opId = conversationOperatorMap.get(id);
-        return opId ? operatorTypeMap.get(opId) === operator_type : false;
-      });
-    }
-
-    // Filter by country
-    if (country && country !== "all") {
-      finalIds = finalIds.filter((id) => {
-        const conv = allConversations.find((c) => c.id === id);
-        if (!conv) return false;
-        const user = userMap.get(conv.user_id);
-        const fictional = fictionalMap.get(conv.fictional_profile_id);
-        return user?.country === country || fictional?.country === country;
-      });
-    }
-
-    // Filter by search
-    if (search && search.trim() !== "") {
-      const searchLower = search.toLowerCase();
-      finalIds = finalIds.filter((id) => {
-        const conv = allConversations.find((c) => c.id === id);
-        if (!conv) return false;
-        const user = userMap.get(conv.user_id);
-        const fictional = fictionalMap.get(conv.fictional_profile_id);
-        return (
-          user?.display_name?.toLowerCase().includes(searchLower) ||
-          user?.email?.toLowerCase().includes(searchLower) ||
-          fictional?.display_name?.toLowerCase().includes(searchLower)
-        );
-      });
-    }
-
-    // ✅ STEP 6: Paginate the filtered IDs
-    const totalFiltered = finalIds.length;
-    const totalPages = Math.ceil(totalFiltered / parseInt(limit));
-    const paginatedIds = finalIds.slice(from, to);
 
     // ✅ STEP 7: Get full details for paginated conversations
     const conversationsWithDetails = [];
 
     // ✅ NEW: Get user IDs for credits
-    const paginatedUserIds = paginatedIds
-      .map((id) => {
-        const conv = allConversations.find((c) => c.id === id);
-        return conv?.user_id;
-      })
-      .filter(Boolean);
+    const paginatedUserIds = pageUserIds;
 
     // ✅ NEW: Fetch credits for all users in one query
     let creditsMap = new Map();
@@ -3578,18 +3719,16 @@ app.get("/manager/conversations", async (req, res) => {
     //   transactionsMap.get(tx.user_id).push(tx);
     // });
 
-    for (const id of paginatedIds) {
-      const conv = allConversations.find((c) => c.id === id);
-      if (!conv) continue;
-
+    for (const conv of paginatedConversations) {
       const user = userMap.get(conv.user_id);
       const fictional = fictionalMap.get(conv.fictional_profile_id);
 
-      // Get messages
-      const { data: messages } = await supabase
-        .from("messages")
-        .select(
-          `
+      // Get messages (paged: long conversations can exceed 1,000 rows)
+      const messages = await fetchAllPages(() =>
+        supabase
+          .from("messages")
+          .select(
+            `
           *,
           operator_accounts!operator_id (
             id,
@@ -3598,9 +3737,11 @@ app.get("/manager/conversations", async (req, res) => {
             operator_type
           )
         `,
-        )
-        .eq("conversation_id", conv.id)
-        .order("created_at", { ascending: true });
+          )
+          .eq("conversation_id", conv.id)
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true }),
+      );
 
       // Get latest message
       const { data: latestMessage } = await supabase
@@ -3646,13 +3787,13 @@ app.get("/manager/conversations", async (req, res) => {
     }
 
     console.log(
-      `✅ Found ${totalFiltered} conversations, showing page ${page} of ${totalPages}`,
+      `✅ Found ${totalFiltered} conversations, showing page ${pageNum} of ${totalPages}`,
     );
 
     res.json({
       conversations: conversationsWithDetails,
       total: totalFiltered,
-      page: parseInt(page),
+      page: pageNum,
       totalPages: totalPages,
     });
   } catch (err) {
@@ -3985,7 +4126,28 @@ app.get("/manager/security-alerts", adminOnly, async (req, res) => {
     if (flagged.error) throw flagged.error;
     if (violations.error) throw violations.error;
 
-    res.json({ flagged: flagged.data || [], violations: violations.data || [] });
+    // The lists show the latest 50; the totals are exact
+    const [flaggedTotal, violationsTotal] = await Promise.all([
+      countRows(() =>
+        supabase
+          .from("flagged_messages")
+          .select("id", { count: "exact", head: true })
+          .eq("reviewed", false),
+      ),
+      countRows(() =>
+        supabase
+          .from("operator_violations")
+          .select("id", { count: "exact", head: true })
+          .eq("resolved", false),
+      ),
+    ]);
+
+    res.json({
+      flagged: flagged.data || [],
+      violations: violations.data || [],
+      flaggedTotal,
+      violationsTotal,
+    });
   } catch (err) {
     console.error("Security alerts error:", err);
     res.status(500).json({ error: err.message });
@@ -4022,30 +4184,47 @@ app.post("/manager/security-alerts/:type/:id/review", adminOnly, async (req, res
 // ==========================
 app.get("/manager/blocked-users", adminOnly, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from("blocked_profiles")
-      .select(
-        `
-        id,
-        blocked_at,
-        user_profiles!user_profile_id (
-          id,
-          display_name,
-          email,
-          country
-        ),
-        fictional_profiles!blocked_fictional_id (
-          id,
-          display_name,
-          country,
-          image_url
-        )
-      `,
-      )
-      .order("blocked_at", { ascending: false });
+    // Plain rows + separate profile lookups: no dependence on PostgREST
+    // finding a foreign key for an embedded join.
+    const blocks = await fetchAllPages(() =>
+      supabase
+        .from("blocked_profiles")
+        .select("id, user_profile_id, blocked_fictional_id, blocked_at")
+        .order("blocked_at", { ascending: false })
+        .order("id", { ascending: false }),
+    );
 
-    if (error) throw error;
-    res.json(data || []);
+    const [users, fictionals] = await Promise.all([
+      fetchAllByIds(
+        blocks.map((b) => b.user_profile_id),
+        (chunk) =>
+          supabase
+            .from("user_profiles")
+            .select("id, display_name, email, country")
+            .in("id", chunk)
+            .order("id"),
+      ),
+      fetchAllByIds(
+        blocks.map((b) => b.blocked_fictional_id),
+        (chunk) =>
+          supabase
+            .from("fictional_profiles")
+            .select("id, display_name, country, image_url")
+            .in("id", chunk)
+            .order("id"),
+      ),
+    ]);
+    const userMap = new Map(users.map((u) => [u.id, u]));
+    const fictionalMap = new Map(fictionals.map((f) => [f.id, f]));
+
+    res.json(
+      blocks.map((b) => ({
+        id: b.id,
+        blocked_at: b.blocked_at,
+        user_profiles: userMap.get(b.user_profile_id) || null,
+        fictional_profiles: fictionalMap.get(b.blocked_fictional_id) || null,
+      })),
+    );
   } catch (err) {
     console.error("Blocked users error:", err);
     res.status(500).json({ error: err.message });
@@ -4168,86 +4347,108 @@ app.post("/manager/operators", managerOrAdmin, async (req, res) => {
 // Get blocked profiles (fixed - same pattern as conversations)
 app.get("/manager/blocked-profiles", adminOnly, async (req, res) => {
   try {
-    const { country = "all", page = 1, limit = 20 } = req.query;
+    const { country = "all" } = req.query;
+    const pageNum = Math.max(1, parseInt(req.query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
 
-    const from = (parseInt(page) - 1) * parseInt(limit);
-    const to = from + parseInt(limit) - 1;
+    const from = (pageNum - 1) * pageSize;
+    const to = from + pageSize - 1;
 
-    console.log("🚫 Fetching blocked profiles...");
+    console.log("🚫 Fetching blocked profiles...", { country, page: pageNum });
 
-    // First, get all blocked profiles with pagination
-    const {
-      data: blocks,
-      error,
-      count,
-    } = await supabase
-      .from("blocked_profiles")
-      .select("*", { count: "exact" })
-      .order("blocked_at", { ascending: false })
-      .range(from, to);
-
-    if (error) {
-      console.error("Blocked profiles query error:", error);
-      return res.status(500).json({ error: error.message });
-    }
-
-    if (!blocks || blocks.length === 0) {
-      return res.json({
-        blocks: [],
-        total: 0,
-        page: parseInt(page),
-        totalPages: 0,
-      });
-    }
-
-    // Get user details for each block (separate queries to avoid join issues)
-    const blocksWithDetails = [];
-
-    for (const block of blocks) {
-      // Get user profile
-      const { data: user } = await supabase
-        .from("user_profiles")
-        .select("*")
-        .eq("id", block.user_profile_id)
-        .maybeSingle();
-
-      // Get fictional profile
-      const { data: fictional } = await supabase
-        .from("fictional_profiles")
-        .select("id, display_name, country")
-        .eq("id", block.blocked_fictional_id)
-        .maybeSingle();
-
-      blocksWithDetails.push({
-        id: block.id,
-        blocked_at: block.blocked_at,
-        user_profiles: user || {
-          display_name: "Unknown User",
-          email: "No email",
-        },
-        fictional_profiles: fictional || {
-          display_name: "Unknown Profile",
-          country: "N/A",
-        },
-      });
-    }
-
-    // Apply country filter
-    let filteredBlocks = blocksWithDetails;
+    // Country filter (the blocked profile's country) is applied in the
+    // database BEFORE paging, so totals and pages stay correct.
+    let fictionalChunks = [null];
     if (country && country !== "all") {
-      filteredBlocks = blocksWithDetails.filter(
-        (block) => block.fictional_profiles?.country === country,
+      const fictionals = await fetchAllPages(() =>
+        supabase
+          .from("fictional_profiles")
+          .select("id")
+          .eq("country", country)
+          .order("id"),
       );
+      if (fictionals.length === 0) {
+        return res.json({ blocks: [], total: 0, page: pageNum, totalPages: 0 });
+      }
+      fictionalChunks = chunkIds(fictionals.map((f) => f.id));
     }
 
-    console.log(`✅ Found ${filteredBlocks.length} blocked profiles`);
+    const blocksQuery = (options, chunk) => {
+      let query = supabase
+        .from("blocked_profiles")
+        .select("id, user_profile_id, blocked_fictional_id, blocked_at", options);
+      if (chunk) query = query.in("blocked_fictional_id", chunk);
+      return query
+        .order("blocked_at", { ascending: false })
+        .order("id", { ascending: false });
+    };
 
-    res.json({
-      blocks: filteredBlocks,
-      total: filteredBlocks.length,
-      page: parseInt(page),
-      totalPages: Math.ceil(filteredBlocks.length / parseInt(limit)),
-    });
+    let blocks;
+    let total;
+    if (fictionalChunks.length === 1) {
+      const { data, error, count } = await blocksQuery(
+        { count: "exact" },
+        fictionalChunks[0],
+      ).range(from, to);
+
+      if (error) {
+        console.error("Blocked profiles query error:", error);
+        return res.status(500).json({ error: error.message });
+      }
+      blocks = data || [];
+      total = count || 0;
+    } else {
+      // Very many profiles in this country: gather, sort, then page
+      const all = [];
+      for (const chunk of fictionalChunks) {
+        all.push(...(await fetchAllPages(() => blocksQuery(undefined, chunk))));
+      }
+      all.sort((a, b) =>
+        String(b.blocked_at).localeCompare(String(a.blocked_at)),
+      );
+      total = all.length;
+      blocks = all.slice(from, to + 1);
+    }
+
+    const totalPages = Math.ceil(total / pageSize);
+
+    if (blocks.length === 0) {
+      return res.json({ blocks: [], total, page: pageNum, totalPages });
+    }
+
+    // Profiles for this page in two queries (was two queries per row)
+    const userIds = [...new Set(blocks.map((b) => b.user_profile_id))];
+    const fictionalIds = [...new Set(blocks.map((b) => b.blocked_fictional_id))];
+    const [usersRes, fictionalsRes] = await Promise.all([
+      supabase.from("user_profiles").select("*").in("id", userIds),
+      supabase
+        .from("fictional_profiles")
+        .select("id, display_name, country, image_url")
+        .in("id", fictionalIds),
+    ]);
+    if (usersRes.error) throw usersRes.error;
+    if (fictionalsRes.error) throw fictionalsRes.error;
+    const userMap = new Map((usersRes.data || []).map((u) => [u.id, u]));
+    const fictionalMap = new Map(
+      (fictionalsRes.data || []).map((f) => [f.id, f]),
+    );
+
+    const blocksWithDetails = blocks.map((block) => ({
+      id: block.id,
+      blocked_at: block.blocked_at,
+      user_profiles: userMap.get(block.user_profile_id) || {
+        display_name: "Unknown User",
+        email: "No email",
+      },
+      fictional_profiles: fictionalMap.get(block.blocked_fictional_id) || {
+        display_name: "Unknown Profile",
+        country: "N/A",
+      },
+    }));
+
+    console.log(`✅ Found ${total} blocked profiles`);
+
+    res.json({ blocks: blocksWithDetails, total, page: pageNum, totalPages });
   } catch (err) {
     console.error("Blocked profiles error:", err);
     res.status(500).json({ error: err.message });
@@ -4266,8 +4467,9 @@ app.get("/manager/reports", adminOnly, async (req, res) => {
     // First, get reports
     let query = supabase
       .from("reports")
-      .select("*")
+      .select("*", { count: "exact" })
       .order("reported_at", { ascending: false })
+      .order("id", { ascending: false })
       .range(from, to);
 
     if (status && status !== "all") {
@@ -4289,9 +4491,9 @@ app.get("/manager/reports", adminOnly, async (req, res) => {
     if (!reports || reports.length === 0) {
       return res.json({
         reports: [],
-        total: 0,
+        total: count || 0,
         page: parseInt(page),
-        totalPages: 0,
+        totalPages: Math.ceil((count || 0) / parseInt(limit)),
       });
     }
 
@@ -4501,11 +4703,58 @@ app.post(
 app.get("/manager/operator-stats", async (req, res) => {
   try {
     const { operator_id, startDate, endDate } = req.query;
+    if (!operator_id) {
+      return res.status(400).json({ error: "Missing operator_id" });
+    }
 
-    let query = supabase
-      .from("messages")
-      .select(
-        `
+    let endIso = null;
+    if (endDate) {
+      const endDateTime = new Date(endDate);
+      endDateTime.setHours(23, 59, 59, 999);
+      endIso = endDateTime.toISOString();
+    }
+
+    const scoped = (query) => {
+      query = query
+        .eq("sender_type", "fictional")
+        .not("operator_id", "is", null)
+        .eq("operator_id", operator_id);
+      if (startDate) query = query.gte("created_at", startDate);
+      if (endIso) query = query.lte("created_at", endIso);
+      return query;
+    };
+
+    // Period starts (each from "now"; the old code mutated one Date, which
+    // made "monthly" start ~37 days back)
+    const now = new Date();
+    const todayReset = new Date(now);
+    if (now.getHours() < 1) {
+      todayReset.setDate(todayReset.getDate() - 1);
+    }
+    todayReset.setHours(1, 0, 0, 0);
+    const weekAgo = new Date(now);
+    weekAgo.setDate(weekAgo.getDate() - 7);
+    const monthAgo = new Date(now);
+    monthAgo.setMonth(monthAgo.getMonth() - 1);
+
+    // Exact counts (were data.length of a list capped at 1,000 rows)
+    const countSince = (since) =>
+      countRows(() => {
+        const query = scoped(
+          supabase.from("messages").select("id", { count: "exact", head: true }),
+        );
+        return since ? query.gte("created_at", since.toISOString()) : query;
+      });
+
+    const [daily, weekly, monthly, allTime, messages] = await Promise.all([
+      countSince(todayReset),
+      countSince(weekAgo),
+      countSince(monthAgo),
+      countSince(null),
+      fetchAllPages(() =>
+        scoped(
+          supabase.from("messages").select(
+            `
         id,
         content,
         created_at,
@@ -4522,54 +4771,21 @@ app.get("/manager/operator-stats", async (req, res) => {
           )
         )
       `,
-      )
-      .eq("sender_type", "fictional")
-      .not("operator_id", "is", null)
-      .eq("operator_id", operator_id);
-
-    if (startDate) {
-      query = query.gte("created_at", startDate);
-    }
-    if (endDate) {
-      const endDateTime = new Date(endDate);
-      endDateTime.setHours(23, 59, 59, 999);
-      query = query.lte("created_at", endDateTime.toISOString());
-    }
-
-    query = query.order("created_at", { ascending: false });
-
-    const { data: messages, error } = await query;
-
-    if (error) throw error;
-
-    // Calculate stats
-    const now = new Date();
-    const todayReset = new Date(now);
-
-    if (now.getHours() < 1) {
-      todayReset.setDate(todayReset.getDate() - 1);
-    }
-
-    todayReset.setHours(1, 0, 0, 0);
-    const weekAgo = new Date(now.setDate(now.getDate() - 7)).toISOString();
-    const monthAgo = new Date(now.setMonth(now.getMonth() - 1)).toISOString();
-
-    const daily =
-      messages?.filter((m) => new Date(m.created_at) >= todayReset).length || 0;
-    const weekly = messages?.filter((m) => m.created_at >= weekAgo).length || 0;
-    const monthly =
-      messages?.filter((m) => m.created_at >= monthAgo).length || 0;
-    const allTime = messages?.length || 0;
+          ),
+        )
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false }),
+      ),
+    ]);
 
     // Format messages for display
-    const formattedMessages =
-      messages?.map((msg) => ({
-        id: msg.id,
-        content: msg.content,
-        created_at: msg.created_at,
-        user: msg.conversations?.user_profiles,
-        fictional: msg.conversations?.fictional_profiles,
-      })) || [];
+    const formattedMessages = messages.map((msg) => ({
+      id: msg.id,
+      content: msg.content,
+      created_at: msg.created_at,
+      user: msg.conversations?.user_profiles,
+      fictional: msg.conversations?.fictional_profiles,
+    }));
 
     res.json({
       stats: { daily, weekly, monthly, allTime },
@@ -4854,19 +5070,19 @@ app.get("/manager/messages", managerOrAdmin, async (req, res) => {
   try {
     const {
       country = "all",
-      page = 1,
-      limit = 20,
       startDate = "",
       endDate = "",
       search = "",
       operator_type = "all",
       message_type = "all",
     } = req.query;
+    const pageNum = Math.max(1, parseInt(req.query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
 
     console.log("📊 Message Analytics request:", {
       country,
-      page,
-      limit,
+      page: pageNum,
+      limit: pageSize,
       startDate,
       endDate,
       search,
@@ -4874,294 +5090,400 @@ app.get("/manager/messages", managerOrAdmin, async (req, res) => {
       message_type,
     });
 
-    const from = (parseInt(page) - 1) * parseInt(limit);
-    const to = from + parseInt(limit) - 1;
+    const from = (pageNum - 1) * pageSize;
+    const to = from + pageSize - 1;
 
-    // STEP 1: Get ALL messages with date filters (no pagination yet)
-    let query = supabase
-      .from("messages")
-      .select("*", { count: "exact" })
-      .order("created_at", { ascending: false });
-
-    // Apply date filters
+    let startIso = null;
+    let endIso = null;
     if (startDate) {
       const startDateTime = new Date(startDate);
       startDateTime.setHours(0, 0, 0, 0);
-      query = query.gte("created_at", startDateTime.toISOString());
+      startIso = startDateTime.toISOString();
     }
-
     if (endDate) {
       const endDateTime = new Date(endDate);
       endDateTime.setHours(23, 59, 59, 999);
-      query = query.lte("created_at", endDateTime.toISOString());
+      endIso = endDateTime.toISOString();
     }
+    const senderFilter =
+      message_type && message_type !== "all"
+        ? message_type === "user"
+          ? "real_user"
+          : "fictional"
+        : null;
 
-    // Apply message type filter at DB level
-    if (message_type && message_type !== "all") {
-      query = query.eq(
-        "sender_type",
-        message_type === "user" ? "real_user" : "fictional",
+    // Date + message type filters, applied in the database
+    const scoped = (query) => {
+      if (startIso) query = query.gte("created_at", startIso);
+      if (endIso) query = query.lte("created_at", endIso);
+      if (senderFilter) query = query.eq("sender_type", senderFilter);
+      return query;
+    };
+    const newestFirst = (query) =>
+      query
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false });
+
+    // "Processed today" = operator replies sent today (UTC date)
+    const todayStart = new Date();
+    todayStart.setUTCHours(0, 0, 0, 0);
+    const tomorrowStart = new Date(todayStart);
+    tomorrowStart.setUTCDate(tomorrowStart.getUTCDate() + 1);
+    const todayKey = todayStart.toISOString().split("T")[0];
+
+    // Every operator (small table) for names and types
+    const allOperators = await fetchAllPages(() =>
+      supabase
+        .from("operator_accounts")
+        .select("id, username, full_name, email, operator_type")
+        .order("id"),
+    );
+    const operatorMap = new Map(allOperators.map((o) => [o.id, o]));
+
+    // Latest free (credit_cost 0) operator reply per conversation
+    const latestReplierFor = async (conversationIds) => {
+      const map = new Map();
+      await Promise.all(
+        conversationIds.map(async (conversationId) => {
+          const { data } = await supabase
+            .from("messages")
+            .select("operator_id")
+            .eq("conversation_id", conversationId)
+            .eq("sender_type", "fictional")
+            .eq("credit_cost", 0)
+            .not("operator_id", "is", null)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (data?.operator_id) map.set(conversationId, data.operator_id);
+        }),
       );
-    }
+      return map;
+    };
 
-    const { data: allMessages, error, count } = await query;
+    const displayOperatorFor = (msg, conversationOperatorMap) => {
+      if (msg.operator_id) {
+        return { operator: operatorMap.get(msg.operator_id) || null, direct: true };
+      }
+      if (msg.sender_type === "real_user") {
+        const opId = conversationOperatorMap.get(msg.conversation_id);
+        return { operator: opId ? operatorMap.get(opId) || null : null, direct: false };
+      }
+      return { operator: null, direct: false };
+    };
 
-    if (error) {
-      console.error("Messages error:", error);
-      return res.status(500).json({ error: error.message });
-    }
+    const hasSearch = search && search.trim() !== "";
+    const needsInMemoryFilter =
+      (operator_type && operator_type !== "all") ||
+      (country && country !== "all") ||
+      hasSearch;
 
-    if (!allMessages || allMessages.length === 0) {
-      return res.json({
-        messages: [],
-        total: 0,
-        page: parseInt(page),
-        totalPages: 0,
-        stats: {
-          totalMessages: 0,
-          userMessages: 0,
-          operatorReplies: 0,
-          processedToday: 0,
-        },
-      });
-    }
+    let pageRows; // message rows for this page, newest first
+    let total;
+    let stats;
+    let conversationOperatorMap = new Map();
 
-    // STEP 2: Get unique conversation IDs
-    const conversationIds = [
-      ...new Set(allMessages.map((m) => m.conversation_id).filter(Boolean)),
-    ];
+    if (!needsInMemoryFilter) {
+      // ✅ Fast path: DB paging + exact counts
+      const { data, error, count } = await newestFirst(
+        scoped(supabase.from("messages").select("*", { count: "exact" })),
+      ).range(from, to);
 
-    // STEP 3: Get conversations with user and fictional data
-    let userMap = new Map();
-    let fictionalMap = new Map();
-    let conversationUserMap = new Map(); // map conversation_id -> { user_id, fictional_id }
+      if (error) {
+        console.error("Messages error:", error);
+        return res.status(500).json({ error: error.message });
+      }
+      pageRows = data || [];
+      total = count || 0;
 
-    if (conversationIds.length > 0) {
-      const { data: conversations } = await supabase
-        .from("conversations")
-        .select("id, user_id, fictional_profile_id")
-        .in("id", conversationIds);
+      const headCount = (extra) =>
+        countRows(() =>
+          extra(
+            scoped(
+              supabase
+                .from("messages")
+                .select("id", { count: "exact", head: true }),
+            ),
+          ),
+        );
+      const [userMessages, operatorReplies, processedToday] =
+        await Promise.all([
+          senderFilter && senderFilter !== "real_user"
+            ? 0
+            : headCount((q) => q.eq("sender_type", "real_user")),
+          senderFilter && senderFilter !== "fictional"
+            ? 0
+            : headCount((q) => q.eq("sender_type", "fictional")),
+          senderFilter && senderFilter !== "fictional"
+            ? 0
+            : headCount((q) =>
+                q
+                  .eq("sender_type", "fictional")
+                  .gte("created_at", todayStart.toISOString())
+                  .lt("created_at", tomorrowStart.toISOString()),
+              ),
+        ]);
+      stats = {
+        totalMessages: total,
+        userMessages,
+        operatorReplies,
+        processedToday,
+      };
+    } else {
+      // ✅ Filtered path: scan every matching message (paged 1,000 at a time)
+      const scanned = await fetchAllPages(() =>
+        newestFirst(
+          scoped(
+            supabase
+              .from("messages")
+              .select(
+                hasSearch
+                  ? "id, created_at, sender_type, operator_id, conversation_id, content"
+                  : "id, created_at, sender_type, operator_id, conversation_id",
+              ),
+          ),
+        ),
+      );
 
-      if (conversations) {
-        // Store conversation mapping
-        conversations.forEach((conv) => {
-          conversationUserMap.set(conv.id, {
-            user_id: conv.user_id,
-            fictional_id: conv.fictional_profile_id,
-          });
-        });
+      const conversationIds = [
+        ...new Set(scanned.map((m) => m.conversation_id).filter(Boolean)),
+      ];
+      const conversations = await fetchAllByIds(conversationIds, (chunk) =>
+        supabase
+          .from("conversations")
+          .select("id, user_id, fictional_profile_id")
+          .in("id", chunk)
+          .order("id"),
+      );
+      const conversationUserMap = new Map(conversations.map((c) => [c.id, c]));
 
-        const userIds = [
-          ...new Set(conversations.map((c) => c.user_id).filter(Boolean)),
-        ];
-        const fictionalIds = [
+      const userMap = new Map();
+      const fictionalMap = new Map();
+      if ((country && country !== "all") || hasSearch) {
+        const users = await fetchAllByIds(
+          conversations.map((c) => c.user_id),
+          (chunk) =>
+            supabase
+              .from("user_profiles")
+              .select("id, display_name, email, country")
+              .in("id", chunk)
+              .order("id"),
+        );
+        users.forEach((u) => userMap.set(u.id, u));
+        const fictionals = await fetchAllByIds(
+          conversations.map((c) => c.fictional_profile_id),
+          (chunk) =>
+            supabase
+              .from("fictional_profiles")
+              .select("id, display_name, country")
+              .in("id", chunk)
+              .order("id"),
+        );
+        fictionals.forEach((f) => fictionalMap.set(f.id, f));
+      }
+
+      if (operator_type && operator_type !== "all") {
+        // Needed for every conversation that has user messages
+        const userConvIds = [
           ...new Set(
-            conversations.map((c) => c.fictional_profile_id).filter(Boolean),
+            scanned
+              .filter((m) => m.sender_type === "real_user" && !m.operator_id)
+              .map((m) => m.conversation_id)
+              .filter(Boolean),
           ),
         ];
+        const replies = await fetchAllByIds(userConvIds, (chunk) =>
+          supabase
+            .from("messages")
+            .select("id, conversation_id, operator_id")
+            .in("conversation_id", chunk)
+            .eq("sender_type", "fictional")
+            .eq("credit_cost", 0)
+            .not("operator_id", "is", null)
+            .order("created_at", { ascending: false })
+            .order("id", { ascending: false }),
+        );
+        replies.forEach((r) => {
+          if (!conversationOperatorMap.has(r.conversation_id)) {
+            conversationOperatorMap.set(r.conversation_id, r.operator_id);
+          }
+        });
+      }
 
-        if (userIds.length > 0) {
-          const { data: users } = await supabase
-            .from("user_profiles")
-            .select("*")
-            .in("id", userIds);
-          userMap = new Map(users?.map((u) => [u.id, u]) || []);
-        }
+      let filtered = scanned;
 
-        if (fictionalIds.length > 0) {
-          const { data: fictionals } = await supabase
-            .from("fictional_profiles")
-            .select("*")
-            .in("id", fictionalIds);
-          fictionalMap = new Map(fictionals?.map((f) => [f.id, f]) || []);
-        }
+      if (operator_type && operator_type !== "all") {
+        filtered = filtered.filter(
+          (msg) =>
+            displayOperatorFor(msg, conversationOperatorMap).operator
+              ?.operator_type === operator_type,
+        );
+      }
+
+      const profilesOf = (msg) => {
+        const conv = conversationUserMap.get(msg.conversation_id);
+        return {
+          user: conv ? userMap.get(conv.user_id) : null,
+          fictional: conv ? fictionalMap.get(conv.fictional_profile_id) : null,
+        };
+      };
+
+      if (country && country !== "all") {
+        filtered = filtered.filter((msg) => {
+          const { user, fictional } = profilesOf(msg);
+          return user?.country === country || fictional?.country === country;
+        });
+      }
+
+      if (hasSearch) {
+        const searchLower = search.toLowerCase();
+        filtered = filtered.filter((msg) => {
+          const { user, fictional } = profilesOf(msg);
+          return (
+            user?.display_name?.toLowerCase().includes(searchLower) ||
+            user?.email?.toLowerCase().includes(searchLower) ||
+            fictional?.display_name?.toLowerCase().includes(searchLower) ||
+            msg.content?.toLowerCase().includes(searchLower)
+          );
+        });
+      }
+
+      total = filtered.length;
+      stats = {
+        totalMessages: total,
+        userMessages: filtered.filter((m) => m.sender_type === "real_user")
+          .length,
+        operatorReplies: filtered.filter((m) => m.sender_type === "fictional")
+          .length,
+        processedToday: filtered.filter(
+          (m) =>
+            m.created_at?.split("T")[0] === todayKey &&
+            m.sender_type === "fictional",
+        ).length,
+      };
+
+      // Full rows for the page only
+      const pageIds = filtered.slice(from, to + 1).map((m) => m.id);
+      if (pageIds.length > 0) {
+        const { data, error } = await supabase
+          .from("messages")
+          .select("*")
+          .in("id", pageIds);
+        if (error) throw error;
+        const byId = new Map((data || []).map((m) => [m.id, m]));
+        pageRows = pageIds.map((id) => byId.get(id)).filter(Boolean);
+      } else {
+        pageRows = [];
       }
     }
 
-    // STEP 4: Get operator details
-    const operatorIds = [
+    // ---- Enrich only the rows on this page ----
+    const pageConvIds = [
+      ...new Set(pageRows.map((m) => m.conversation_id).filter(Boolean)),
+    ];
+    const convMap = new Map();
+    const userMap = new Map();
+    const fictionalMap = new Map();
+    if (pageConvIds.length > 0) {
+      const { data: convs } = await supabase
+        .from("conversations")
+        .select("id, user_id, fictional_profile_id")
+        .in("id", pageConvIds);
+      (convs || []).forEach((c) => convMap.set(c.id, c));
+
+      const userIds = [...new Set((convs || []).map((c) => c.user_id).filter(Boolean))];
+      const fictionalIds = [
+        ...new Set((convs || []).map((c) => c.fictional_profile_id).filter(Boolean)),
+      ];
+      const [usersRes, fictionalsRes] = await Promise.all([
+        userIds.length
+          ? supabase.from("user_profiles").select("*").in("id", userIds)
+          : { data: [] },
+        fictionalIds.length
+          ? supabase.from("fictional_profiles").select("*").in("id", fictionalIds)
+          : { data: [] },
+      ]);
+      (usersRes.data || []).forEach((u) => userMap.set(u.id, u));
+      (fictionalsRes.data || []).forEach((f) => fictionalMap.set(f.id, f));
+    }
+
+    // Replier for user messages on this page (if not already known)
+    const missingConvIds = [
       ...new Set(
-        allMessages.filter((m) => m.operator_id).map((m) => m.operator_id),
+        pageRows
+          .filter(
+            (m) =>
+              m.sender_type === "real_user" &&
+              !m.operator_id &&
+              !conversationOperatorMap.has(m.conversation_id),
+          )
+          .map((m) => m.conversation_id)
+          .filter(Boolean),
       ),
     ];
-    let operatorMap = new Map();
-
-    if (operatorIds.length > 0) {
-      const { data: operators } = await supabase
-        .from("operator_accounts")
-        .select("id, username, full_name, email, operator_type")
-        .in("id", operatorIds);
-      operatorMap = new Map(operators?.map((o) => [o.id, o]) || []);
+    if (missingConvIds.length > 0) {
+      const extra = await latestReplierFor(missingConvIds);
+      extra.forEach((opId, convId) => conversationOperatorMap.set(convId, opId));
     }
 
-    // STEP 5: Get operator_type for all operators (for filtering)
-    const { data: allOperators } = await supabase
-      .from("operator_accounts")
-      .select("id, operator_type");
-    const operatorTypeMap = new Map(
-      allOperators?.map((o) => [o.id, o.operator_type]) || [],
-    );
-
-    // STEP 6: Get the operator who replied to each conversation (the latest fictional message)
-    let conversationOperatorMap = new Map(); // conversation_id -> operator_id
-
-    if (conversationIds.length > 0) {
-      const { data: conversationReplies } = await supabase
-        .from("messages")
-        .select("conversation_id, operator_id")
-        .in("conversation_id", conversationIds)
-        .eq("sender_type", "fictional")
-        .eq("credit_cost", 0)
-        .order("created_at", { ascending: false });
-
-      // For each conversation, get the operator who replied (first one found)
-      conversationReplies?.forEach((reply) => {
-        if (
-          !conversationOperatorMap.has(reply.conversation_id) &&
-          reply.operator_id
-        ) {
-          conversationOperatorMap.set(reply.conversation_id, reply.operator_id);
-        }
-      });
-    }
-
-    // STEP 7: Calculate today's processed count for each operator
+    // Today's processed count per operator shown on this page (exact)
     const todayReset = new Date();
     todayReset.setHours(1, 0, 0, 0);
     const resetTimeUTC = todayReset.toISOString();
-
-    const { data: todayCounts } = await supabase
-      .from("messages")
-      .select("operator_id")
-      .eq("sender_type", "fictional")
-      .eq("credit_cost", 0)
-      .gte("created_at", resetTimeUTC);
-
-    const operatorTodayCount = {};
-    todayCounts?.forEach((msg) => {
-      if (msg.operator_id) {
-        operatorTodayCount[msg.operator_id] =
-          (operatorTodayCount[msg.operator_id] || 0) + 1;
-      }
-    });
-
-    // STEP 8: Build ALL messages with user/fictional data
-    let allFormattedMessages = [];
-
-    for (const msg of allMessages) {
-      const convInfo = conversationUserMap.get(msg.conversation_id);
-
-      let user = null;
-      let fictional = null;
-
-      if (convInfo) {
-        user = userMap.get(convInfo.user_id);
-        fictional = fictionalMap.get(convInfo.fictional_id);
-      }
-
-      // Determine which operator to show
-      let displayOperator = null;
-      let isDirectOperator = false;
-
-      if (msg.operator_id) {
-        // This message has an operator directly (operator reply)
-        displayOperator = operatorMap.get(msg.operator_id);
-        isDirectOperator = true;
-      } else if (msg.sender_type === "real_user") {
-        // For user messages, show the operator who handled this conversation
-        const conversationOperatorId = conversationOperatorMap.get(
-          msg.conversation_id,
+    const shownOperators = new Map();
+    for (const msg of pageRows) {
+      const { operator } = displayOperatorFor(msg, conversationOperatorMap);
+      if (operator) shownOperators.set(operator.id, 0);
+    }
+    await Promise.all(
+      [...shownOperators.keys()].map(async (operatorId) => {
+        shownOperators.set(
+          operatorId,
+          await countRows(() =>
+            supabase
+              .from("messages")
+              .select("id", { count: "exact", head: true })
+              .eq("operator_id", operatorId)
+              .eq("sender_type", "fictional")
+              .eq("credit_cost", 0)
+              .gte("created_at", resetTimeUTC),
+          ),
         );
-        if (conversationOperatorId) {
-          displayOperator = operatorMap.get(conversationOperatorId);
-          isDirectOperator = false;
-        }
-      }
+      }),
+    );
 
-      const processedToday = displayOperator
-        ? operatorTodayCount[displayOperator.id] || 0
-        : 0;
-      const msgOperatorType = displayOperator
-        ? displayOperator.operator_type
-        : msg.operator_id
-          ? operatorTypeMap.get(msg.operator_id)
-          : null;
-
-      allFormattedMessages.push({
+    const paginatedMessages = pageRows.map((msg) => {
+      const conv = convMap.get(msg.conversation_id);
+      const { operator, direct } = displayOperatorFor(
+        msg,
+        conversationOperatorMap,
+      );
+      return {
         id: msg.id,
         content: msg.content,
+        image_url: msg.image_url || null,
         created_at: msg.created_at,
         sender_type: msg.sender_type,
         operator_id: msg.operator_id,
         conversation_id: msg.conversation_id,
-        user: user,
-        fictional: fictional,
-        operator: displayOperator,
-        is_direct_operator: isDirectOperator,
-        processed_today: processedToday,
-        operator_type: msgOperatorType,
-      });
-    }
-
-    // STEP 9: Apply filters (operator_type, country, search)
-    let filteredMessages = [...allFormattedMessages];
-
-    // Apply operator type filter
-    if (operator_type && operator_type !== "all") {
-      filteredMessages = filteredMessages.filter(
-        (msg) => msg.operator_type === operator_type,
-      );
-    }
-
-    // Apply country filter
-    if (country && country !== "all") {
-      filteredMessages = filteredMessages.filter(
-        (msg) =>
-          msg.user?.country === country || msg.fictional?.country === country,
-      );
-    }
-
-    // Apply search filter
-    if (search && search.trim() !== "") {
-      const searchLower = search.toLowerCase();
-      filteredMessages = filteredMessages.filter(
-        (msg) =>
-          msg.user?.display_name?.toLowerCase().includes(searchLower) ||
-          msg.user?.email?.toLowerCase().includes(searchLower) ||
-          msg.fictional?.display_name?.toLowerCase().includes(searchLower) ||
-          msg.content?.toLowerCase().includes(searchLower),
-      );
-    }
-
-    // STEP 10: Calculate stats (before pagination)
-    const today = new Date().toISOString().split("T")[0];
-    const stats = {
-      totalMessages: filteredMessages.length,
-      userMessages: filteredMessages.filter(
-        (m) => m.sender_type === "real_user",
-      ).length,
-      operatorReplies: filteredMessages.filter(
-        (m) => m.sender_type === "fictional",
-      ).length,
-      processedToday: filteredMessages.filter(
-        (m) =>
-          m.created_at?.split("T")[0] === today &&
-          m.sender_type === "fictional",
-      ).length,
-    };
-
-    // STEP 11: Apply pagination
-    const paginatedMessages = filteredMessages.slice(from, to + 1);
+        user: conv ? userMap.get(conv.user_id) || null : null,
+        fictional: conv ? fictionalMap.get(conv.fictional_profile_id) || null : null,
+        operator,
+        is_direct_operator: direct,
+        processed_today: operator ? shownOperators.get(operator.id) || 0 : 0,
+        operator_type: operator?.operator_type || null,
+      };
+    });
 
     console.log(
-      `✅ Total: ${filteredMessages.length}, Showing page ${page}: ${paginatedMessages.length} messages`,
+      `✅ Total: ${total}, Showing page ${pageNum}: ${paginatedMessages.length} messages`,
     );
 
     res.json({
       messages: paginatedMessages,
-      total: filteredMessages.length,
-      page: parseInt(page),
-      totalPages: Math.ceil(filteredMessages.length / parseInt(limit)),
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / pageSize),
       stats,
     });
   } catch (err) {
@@ -5200,13 +5522,14 @@ app.get("/manager/queue-stats", adminOnly, async (req, res) => {
     if (assignedError) throw assignedError;
 
     // 3. ✅ FIXED: Get UNIQUE active operators (not sessions)
-    const { data: activeSessions, error: activeError } = await supabase
-      .from("operator_sessions")
-      .select("operator_id")
-      .eq("status", "online")
-      .gte("last_heartbeat", staleThreshold.toISOString());
-
-    if (activeError) throw activeError;
+    const activeSessions = await fetchAllPages(() =>
+      supabase
+        .from("operator_sessions")
+        .select("operator_id")
+        .eq("status", "online")
+        .gte("last_heartbeat", staleThreshold.toISOString())
+        .order("operator_id"),
+    );
 
     // Count unique operators (not sessions)
     const uniqueOperators = new Set();
@@ -5218,10 +5541,13 @@ app.get("/manager/queue-stats", adminOnly, async (req, res) => {
     const activeOperators = uniqueOperators.size;
 
     // 4. Get pending messages by country
-    const { data: pendingByCountry, error: countryError } = await supabase
-      .from("message_queue")
-      .select(
-        `
+    // Paged: more than 1,000 pending rows used to be silently dropped
+    const pendingByCountry = await fetchAllPages(() =>
+      supabase
+        .from("message_queue")
+        .select(
+          `
+        id,
         conversation_id,
         conversations!inner (
           user_profiles!conversations_user_id_fkey (
@@ -5229,11 +5555,11 @@ app.get("/manager/queue-stats", adminOnly, async (req, res) => {
           )
         )
       `,
-      )
-      .eq("status", "pending")
-      .eq("conversation_assigned", false);
-
-    if (countryError) throw countryError;
+        )
+        .eq("status", "pending")
+        .eq("conversation_assigned", false)
+        .order("id"),
+    );
 
     // Count pending messages by country
     const countryCounts = {};
