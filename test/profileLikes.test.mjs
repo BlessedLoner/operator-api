@@ -1,0 +1,12 @@
+process.env.RESEND_API_KEY ||= "re_test_placeholder";
+const { isActiveNow, ACTIVE_WINDOW_MS } = await import("../src/routes/profileLikes.js");
+let pass = 0, fail = 0;
+const t = (n, ok) => { ok ? pass++ : (fail++, console.log("FAIL", n)); };
+const now = Date.parse("2026-12-13T12:00:00Z");
+t("never active = away", !isActiveNow(null, now));
+t("garbage = away", !isActiveNow("nope", now));
+t("1 min ago = active", isActiveNow(new Date(now - 60e3).toISOString(), now));
+t("just under window = active", isActiveNow(new Date(now - ACTIVE_WINDOW_MS + 1000).toISOString(), now));
+t("10 min ago = away", !isActiveNow(new Date(now - 10 * 60e3).toISOString(), now));
+console.log(`profileLikes: ${pass} passed, ${fail} failed`);
+if (fail) process.exit(1);

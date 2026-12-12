@@ -180,7 +180,11 @@ export function createAuth(supabase) {
         .eq("user_id", user.id)
         .maybeSingle();
 
-      let isAdmin = !!(manager && manager.is_active && manager.role === "admin");
+      let isAdmin = !!(
+        manager &&
+        manager.is_active &&
+        ["admin", "supervisor"].includes(manager.role)
+      );
 
       if (!isAdmin) {
         // NOTE: only safe once RLS stops users editing their own role.

@@ -11,6 +11,7 @@ import { sendNewMessageEmail } from "./src/services/emailService.js";
 import { wantsEmail, unsubscribeUrl } from "./src/lib/emailPrefs.js";
 import { createEmailPrefsRouter } from "./src/routes/emailPrefs.js";
 import { createProfileStudioRouter } from "./src/routes/profileStudio.js";
+import { createProfileLikesRouter } from "./src/routes/profileLikes.js";
 // ✅ Add this:
 import {
   maskUserMessage,
@@ -6604,6 +6605,18 @@ app.delete("/admin/states/:id", async (req, res) => {
 // PROFILE STUDIO (creators submit, supervisors approve)
 // ==========================
 app.use(createProfileStudioRouter({ supabase, rateLimit, requireRole }));
+
+// ==========================
+// PROFILES LIKING MEMBERS (+ member heartbeat for "on the site")
+// ==========================
+app.use(
+  createProfileLikesRouter({
+    supabase,
+    rateLimit,
+    verifySupabaseUser,
+    getBearerToken,
+  }),
+);
 
 // ==========================
 // MEMBER EMAIL SETTINGS + UNSUBSCRIBE
