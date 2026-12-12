@@ -8,6 +8,8 @@ import { createFlutterwaveRouter } from "./src/routes/flutterwave.js";
 import { getActiveProvider } from "./src/lib/checkout.js";
 import { createAuth, rateLimit, orFilterLike } from "./src/auth.js";
 import { sendNewMessageEmail } from "./src/services/emailService.js";
+import { wantsEmail, unsubscribeUrl } from "./src/lib/emailPrefs.js";
+import { createEmailPrefsRouter } from "./src/routes/emailPrefs.js";
 // ✅ Add this:
 import {
   maskUserMessage,
@@ -3047,11 +3049,15 @@ app.post("/poker/send-flirt", async (req, res) => {
     // Get the user's auth email
     const { data: profileData, error: profileError } = await supabase
       .from("user_profiles")
-      .select("user_id")
+      .select("*")
       .eq("id", user_profile_id)
       .single();
 
-    if (!profileError && profileData?.user_id) {
+    if (
+      !profileError &&
+      profileData?.user_id &&
+      wantsEmail(profileData, "messages")
+    ) {
       try {
         // Get Auth user
         const {
@@ -3089,6 +3095,8 @@ app.post("/poker/send-flirt", async (req, res) => {
             senderPhoto: fictionalProfile?.image_url,
 
             preview: content,
+
+            unsubscribeUrl: unsubscribeUrl(user_profile_id, "messages"),
           });
           console.log("📧 Email notification sent to", user.email);
         }
@@ -5899,60 +5907,68 @@ app.get(
 
       if (userError) throw userError;
 
-      // Build query for matching fictional profiles
-      let query = supabase
-        .from("fictional_profiles")
-        .select("*")
-        .eq("is_deleted", false)
-        .eq("country", user.country);
-
-      // Match by state if available
-      if (user.state) {
-        query = query.eq("state", user.state);
-      }
-
-      // Match by city if available
-      if (user.city) {
-        query = query.ilike("city", `%${user.city}%`);
-      }
-
-      // Match by age range (±5 years)
-      if (user.age) {
-        const minAge = Math.max(18, user.age - 5);
-        const maxAge = user.age + 5;
-        query = query.gte("age", minAge).lte("age", maxAge);
-      }
-
-      // Get up to 20 profiles
-      const { data: profiles, error: profileError } = await query.limit(20);
-
-      if (profileError) throw profileError;
-
-      // If not enough profiles, get more from same country
-      let results = profiles || [];
-      if (results.length < 20) {
-        const { data: moreProfiles } = await supabase
-          .from("fictional_profiles")
-          .select("*")
-          .eq("is_deleted", false)
-          .eq("country", user.country)
-          .limit(20 - results.length);
-
-        if (moreProfiles) {
-          const existingIds = new Set(results.map((p) => p.id));
-          const uniqueMore = moreProfiles.filter((p) => !existingIds.has(p.id));
-          results = [...results, ...uniqueMore];
+      // All active profiles in the member's country (paged past 1,000 rows)
+      const candidates = [];
+      if (user.country) {
+        for (let from = 0; ; from += 1000) {
+          const { data, error } = await supabase
+            .from("fictional_profiles")
+            .select("*")
+            .eq("is_deleted", false)
+            .eq("country", user.country)
+            .order("id", { ascending: true })
+            .range(from, from + 999);
+          if (error) throw error;
+          candidates.push(...(data || []));
+          if (!data || data.length < 1000) break;
         }
       }
 
-      // Shuffle results
-      for (let i = results.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [results[i], results[j]] = [results[j], results[i]];
-      }
+      // Profiles that already have a conversation with this member
+      const { data: convs } = await supabase
+        .from("conversations")
+        .select("fictional_profile_id")
+        .eq("user_id", user.id);
+      const chattingIds = new Set(
+        (convs || []).map((c) => c.fictional_profile_id),
+      );
+
+      // Rank by closeness: same city > same state > neighbouring state >
+      // rest of country; within each, similar age first and profiles that
+      // aren't already chatting with this member first. Shuffled within a
+      // rank so suggestions stay varied.
+      const geo = await loadPokerGeo();
+      const userState = normText(user.state);
+      const userCity = normText(user.city);
+      const nearbyStates = geo.neighbors.get(userState) || new Set();
+      const LEVEL_RANK = { city: 0, state: 1, nearby: 2, country: 3 };
+
+      const ranked = candidates.map((p) => {
+        const pState = normText(p.state);
+        const match_level =
+          userState && pState === userState
+            ? userCity && normText(p.city) === userCity
+              ? "city"
+              : "state"
+            : nearbyStates.has(pState)
+              ? "nearby"
+              : "country";
+        const ageClose =
+          !user.age || !p.age || Math.abs(Number(p.age) - Number(user.age)) <= 5;
+        const already_chatting = chattingIds.has(p.id);
+        const rank =
+          LEVEL_RANK[match_level] * 4 +
+          (ageClose ? 0 : 2) +
+          (already_chatting ? 1 : 0);
+        return { ...p, match_level, already_chatting, _rank: rank, _r: Math.random() };
+      });
+
+      ranked.sort((a, b) => a._rank - b._rank || a._r - b._r);
+
+      const results = ranked.slice(0, 20).map(({ _rank, _r, ...p }) => p);
 
       res.json({
-        suggested_profiles: results.slice(0, 20),
+        suggested_profiles: results,
         matched_criteria: {
           state: user.state || "any",
           city: user.city || "any",
@@ -6131,11 +6147,11 @@ app.post(
         try {
           const { data: userProfile } = await supabase
             .from("user_profiles")
-            .select("user_id, display_name")
+            .select("*")
             .eq("id", user_id)
             .single();
 
-          if (userProfile?.user_id) {
+          if (userProfile?.user_id && wantsEmail(userProfile, "messages")) {
             const {
               data: { user },
               error: authError,
@@ -6160,6 +6176,7 @@ app.post(
                   .join(", "),
                 senderPhoto: fictionalProfile?.image_url,
                 preview: content,
+                unsubscribeUrl: unsubscribeUrl(user_id, "messages"),
               });
               console.log("📧 Email notification sent to", user.email);
             }
@@ -6553,6 +6570,13 @@ app.delete("/admin/states/:id", async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// ==========================
+// MEMBER EMAIL SETTINGS + UNSUBSCRIBE
+// ==========================
+app.use(
+  createEmailPrefsRouter({ supabase, verifySupabaseUser, getBearerToken }),
+);
 
 // ==========================
 // CREDIT PURCHASE ROUTES (Paystack / Flutterwave)

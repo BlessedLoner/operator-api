@@ -9,10 +9,15 @@ async function sendNewMessageEmail({
   senderLocation,
   senderPhoto,
   preview,
+  unsubscribeUrl,
 }) {
   try {
     const response = await resend.emails.send({
       from: "StripPals <notifications@strippals.com>",
+      // Lets mail apps show their own one-click "Unsubscribe" button
+      headers: unsubscribeUrl
+        ? { "List-Unsubscribe": `<${unsubscribeUrl}>` }
+        : undefined,
 
       to,
 
@@ -121,6 +126,12 @@ async function sendNewMessageEmail({
                   text-align:center;
               ">
                   You're receiving this because you have a StripPals account.
+                  ${
+                    unsubscribeUrl
+                      ? `<br /><a href="${unsubscribeUrl}" style="color:#888;">Stop message emails</a>
+                  · <a href="https://www.strippals.com/settings" style="color:#888;">Email settings</a>`
+                      : ""
+                  }
               </p>
 
           </div>
