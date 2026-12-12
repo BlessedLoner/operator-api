@@ -10,6 +10,7 @@ import { createAuth, rateLimit, orFilterLike } from "./src/auth.js";
 import { sendNewMessageEmail } from "./src/services/emailService.js";
 import { wantsEmail, unsubscribeUrl } from "./src/lib/emailPrefs.js";
 import { createEmailPrefsRouter } from "./src/routes/emailPrefs.js";
+import { createProfileStudioRouter } from "./src/routes/profileStudio.js";
 // ✅ Add this:
 import {
   maskUserMessage,
@@ -91,7 +92,29 @@ const withoutSecrets = (row) => {
   const { password_hash, password, ...rest } = row;
   return rest;
 };
-const MANAGER_ROLES = ["admin", "manager", "viewer"];
+const MANAGER_ROLES = ["supervisor", "admin", "manager", "viewer"];
+
+// Only supervisors may create, change or remove supervisor accounts.
+// Returns true (and sends 403) when the request must stop.
+async function blockSupervisorChange(req, res, { targetId, newRole } = {}) {
+  if (req.manager?.role === "supervisor") return false;
+  if (newRole === "supervisor") {
+    res.status(403).json({ error: "Only a supervisor can make supervisors." });
+    return true;
+  }
+  if (targetId) {
+    const { data } = await supabase
+      .from("managers")
+      .select("role")
+      .eq("id", targetId)
+      .maybeSingle();
+    if (data?.role === "supervisor") {
+      res.status(403).json({ error: "Only a supervisor can change a supervisor." });
+      return true;
+    }
+  }
+  return false;
+}
 
 // Login brute-force protection: 10 attempts per 15 min per IP + username
 const loginLimiter = rateLimit({
@@ -5058,6 +5081,7 @@ app.post("/manager/managers", adminOnly, async (req, res) => {
     if (role && !MANAGER_ROLES.includes(role)) {
       return res.status(400).json({ error: "Invalid role" });
     }
+    if (await blockSupervisorChange(req, res, { newRole: role })) return;
 
     // Check if username already exists in managers table
     const { data: existing, error: checkError } = await supabase
@@ -5125,10 +5149,13 @@ app.put("/manager/managers/:id", adminOnly, async (req, res) => {
     if (role && !MANAGER_ROLES.includes(role)) {
       return res.status(400).json({ error: "Invalid role" });
     }
-    if (id === req.manager.id && role && role !== "admin") {
+    if (id === req.manager.id && role && role !== req.manager.role) {
       return res
         .status(400)
-        .json({ error: "You cannot remove your own admin role" });
+        .json({ error: "You cannot change your own role" });
+    }
+    if (await blockSupervisorChange(req, res, { targetId: id, newRole: role })) {
+      return;
     }
     if (password && String(password).length < 8) {
       return res
@@ -5189,6 +5216,7 @@ app.post("/manager/managers/:id/toggle-active", adminOnly, async (req, res) => {
         .status(400)
         .json({ error: "You cannot deactivate your own account" });
     }
+    if (await blockSupervisorChange(req, res, { targetId: id })) return;
 
     console.log("🔒 Toggle manager active:", { id, is_active });
 
@@ -5242,6 +5270,7 @@ app.delete("/manager/managers/:id", adminOnly, async (req, res) => {
         .status(400)
         .json({ error: "You cannot delete your own account" });
     }
+    if (await blockSupervisorChange(req, res, { targetId: id })) return;
 
     const { error } = await supabase.from("managers").delete().eq("id", id);
 
@@ -6570,6 +6599,11 @@ app.delete("/admin/states/:id", async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// ==========================
+// PROFILE STUDIO (creators submit, supervisors approve)
+// ==========================
+app.use(createProfileStudioRouter({ supabase, rateLimit, requireRole }));
 
 // ==========================
 // MEMBER EMAIL SETTINGS + UNSUBSCRIBE
