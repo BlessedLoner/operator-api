@@ -153,8 +153,8 @@ export function createAuth(supabase) {
   // Use AFTER requireManager.
   function requireRole(...roles) {
     return (req, res, next) => {
-      // Supervisors sit above admins and pass every manager role check
-      if (req.manager?.role === "supervisor") return next();
+      // Owners and supervisors sit above admins and pass every manager role check
+      if (["owner", "supervisor"].includes(req.manager?.role)) return next();
       if (!req.manager || !roles.includes(req.manager.role)) {
         return res.status(403).json({ error: "Insufficient permissions" });
       }
@@ -183,7 +183,7 @@ export function createAuth(supabase) {
       let isAdmin = !!(
         manager &&
         manager.is_active &&
-        ["admin", "supervisor"].includes(manager.role)
+        ["admin", "supervisor", "owner"].includes(manager.role)
       );
 
       if (!isAdmin) {

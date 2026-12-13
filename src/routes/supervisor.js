@@ -23,7 +23,7 @@ const OPERATOR_SCOPES = { regular: "regular", stopped: "stopped", poke: "poke", 
 export function createSupervisorRouter({ supabase, requireRole, rateLimit, data }) {
   const router = express.Router();
   const supervisorOnly = requireRole("supervisor");
-  const isSupervisor = (req) => req.manager?.role === "supervisor";
+  const isSupervisor = (req) => ["owner", "supervisor"].includes(req.manager?.role);
 
   // ---------------- QUEUE ----------------
 
@@ -62,6 +62,11 @@ export function createSupervisorRouter({ supabase, requireRole, rateLimit, data 
         updated_at: new Date().toISOString(),
       });
       if (error) throw error;
+      // History for the owner dashboard (ignore if the table isn't there yet)
+      await supabase
+        .from("queue_control_log")
+        .insert({ scope, paused, message: paused ? message : null, manager_id: req.manager.id })
+        .then(() => {}, () => {});
       data.clearControlsCache();
       console.log(`⏸️ Queue ${scope} ${paused ? "paused" : "resumed"} by ${req.manager.username}`);
       res.json({ success: true });
@@ -138,8 +143,8 @@ export function createSupervisorRouter({ supabase, requireRole, rateLimit, data 
         .eq("id", req.params.id)
         .maybeSingle();
       if (!target) return res.status(404).json({ error: "Manager not found." });
-      if (target.role === "supervisor") {
-        return res.status(400).json({ error: "Supervisors always see everything." });
+      if (["owner", "supervisor"].includes(target.role)) {
+        return res.status(400).json({ error: "Owners and supervisors always see everything." });
       }
 
       const history_days = intOrNull(req.body?.history_days, 1, 3650);
@@ -209,7 +214,7 @@ export function createSupervisorRouter({ supabase, requireRole, rateLimit, data 
         supabase
           .from("managers")
           .select("id, username, full_name, role")
-          .neq("role", "supervisor")
+          .not("role", "in", "(supervisor,owner)")
           .order("username"),
         supabase
           .from("staff_messages")
@@ -331,7 +336,7 @@ export function createSupervisorRouter({ supabase, requireRole, rateLimit, data 
         .select("id, role")
         .eq("id", threadId)
         .maybeSingle();
-      if (!target || target.role === "supervisor") {
+      if (!target || ["owner", "supervisor"].includes(target.role)) {
         return res.status(404).json({ error: "Chat not found." });
       }
 

@@ -13,6 +13,7 @@ import { createEmailPrefsRouter } from "./src/routes/emailPrefs.js";
 import { createProfileStudioRouter } from "./src/routes/profileStudio.js";
 import { createProfileLikesRouter } from "./src/routes/profileLikes.js";
 import { createSupervisorRouter } from "./src/routes/supervisor.js";
+import { createOwnerRouter } from "./src/routes/owner.js";
 import {
   createSupervisorData,
   capPagedBody,
@@ -100,14 +101,23 @@ const withoutSecrets = (row) => {
   const { password_hash, password, ...rest } = row;
   return rest;
 };
-const MANAGER_ROLES = ["supervisor", "admin", "manager", "viewer"];
+const MANAGER_ROLES = ["owner", "supervisor", "admin", "manager", "viewer"];
 
-// Only supervisors may create, change or remove supervisor accounts.
-// Returns true (and sends 403) when the request must stop.
+// Only the owner creates or changes owners; only supervisors (or the
+// owner) create or change supervisors. Returns true (and sends 403)
+// when the request must stop.
 async function blockSupervisorChange(req, res, { targetId, newRole } = {}) {
-  if (req.manager?.role === "supervisor") return false;
-  if (newRole === "supervisor") {
-    res.status(403).json({ error: "Only a supervisor can make supervisors." });
+  const actor = req.manager?.role;
+  if (actor === "owner") return false;
+  const allowed = (role) =>
+    role === "owner" ? false : role === "supervisor" ? actor === "supervisor" : true;
+
+  if (newRole && !allowed(newRole)) {
+    res.status(403).json({
+      error: newRole === "owner"
+        ? "Only the owner can make owners."
+        : "Only a supervisor can make supervisors.",
+    });
     return true;
   }
   if (targetId) {
@@ -116,8 +126,12 @@ async function blockSupervisorChange(req, res, { targetId, newRole } = {}) {
       .select("role")
       .eq("id", targetId)
       .maybeSingle();
-    if (data?.role === "supervisor") {
-      res.status(403).json({ error: "Only a supervisor can change a supervisor." });
+    if (data && !allowed(data.role)) {
+      res.status(403).json({
+        error: data.role === "owner"
+          ? "Only the owner can change the owner account."
+          : "Only a supervisor can change a supervisor.",
+      });
       return true;
     }
   }
@@ -6727,6 +6741,11 @@ app.delete("/admin/states/:id", async (req, res) => {
 // PROFILE STUDIO (creators submit, supervisors approve)
 // ==========================
 app.use(createProfileStudioRouter({ supabase, rateLimit, requireRole }));
+
+// ==========================
+// OWNER DASHBOARD (owner role only)
+// ==========================
+app.use(createOwnerRouter({ supabase }));
 
 // ==========================
 // SUPERVISORS: queue pause, manager view limits, staff chat

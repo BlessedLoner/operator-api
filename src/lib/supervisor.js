@@ -84,7 +84,7 @@ export function createSupervisorData(supabase) {
   // What this manager may see. null = everything (supervisors, and
   // managers without settings, exactly like before).
   async function viewScope(manager) {
-    if (!manager || manager.role === "supervisor") return null;
+    if (!manager || ["owner", "supervisor"].includes(manager.role)) return null;
     const hit = scopeCache.get(manager.id);
     if (hit && Date.now() - hit.at < CACHE_MS) return hit.value;
 
