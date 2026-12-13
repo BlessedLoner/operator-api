@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test": "node test/paystack.test.mjs && node test/flutterwave.test.mjs && node test/emailPrefs.test.mjs && node test/profileDraft.test.mjs && node test/profileLikes.test.mjs"
+    "test": "node test/paystack.test.mjs && node test/flutterwave.test.mjs && node test/emailPrefs.test.mjs && node test/profileDraft.test.mjs && node test/profileLikes.test.mjs && node test/supervisor.test.mjs"
   },
   "keywords": [],
   "author": "",

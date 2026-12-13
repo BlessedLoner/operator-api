@@ -12,6 +12,13 @@ import { wantsEmail, unsubscribeUrl } from "./src/lib/emailPrefs.js";
 import { createEmailPrefsRouter } from "./src/routes/emailPrefs.js";
 import { createProfileStudioRouter } from "./src/routes/profileStudio.js";
 import { createProfileLikesRouter } from "./src/routes/profileLikes.js";
+import { createSupervisorRouter } from "./src/routes/supervisor.js";
+import {
+  createSupervisorData,
+  capPagedBody,
+  clampStartDate,
+  historyFloor,
+} from "./src/lib/supervisor.js";
 // ✅ Add this:
 import {
   maskUserMessage,
@@ -150,6 +157,66 @@ app.use("/poker", requireOperator);
 
 // Manager app routes: verified Supabase session + active managers row
 app.use("/manager", requireManager);
+
+// What this manager may see (set by supervisors). req.viewScope is null
+// for supervisors and for managers with no settings (see everything).
+const supervisorData = createSupervisorData(supabase);
+const LIST_ROUTES = {
+  "/conversations": "conversations",
+  "/messages": "messages",
+};
+app.use("/manager", async (req, res, next) => {
+  if (!req.manager) return next();
+  const scope = await supervisorData.viewScope(req.manager);
+  req.viewScope = scope;
+  if (!scope) return next();
+
+  if (req.method === "GET" && req.path === "/managers" && !scope.canSeeManagers) {
+    return res.status(403).json({ error: "You don't have access to the managers list." });
+  }
+
+  const listKey = LIST_ROUTES[req.path];
+  if (req.method === "GET" && listKey) {
+    // History limit: never earlier than the allowed first day
+    const floor = historyFloor(scope.historyDays);
+    if (floor) {
+      const query = {
+        ...req.query,
+        startDate: clampStartDate(req.query.startDate, floor),
+      };
+      Object.defineProperty(req, "query", {
+        value: query,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+    // Row limit: trim the list and totals
+    if (scope.maxRows) {
+      const page = Math.max(1, parseInt(req.query.page) || 1);
+      const pageSize = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+      const json = res.json.bind(res);
+      res.json = (body) =>
+        json(capPagedBody(body, { maxRows: scope.maxRows, page, pageSize, listKey }));
+    }
+  }
+  next();
+});
+
+// Operator ids a team-limited manager may see (null = all)
+const teamOperatorIds = (req) =>
+  req.viewScope?.operatorIds ? [...req.viewScope.operatorIds] : null;
+
+// Reply used by "get next work" routes while a supervisor has paused it
+async function pausedReply(operatorType, extra) {
+  const pause = await supervisorData.queuePause(operatorType);
+  if (!pause.paused) return null;
+  return {
+    ...extra,
+    paused: true,
+    message: pause.message || "The queue is paused by a supervisor.",
+  };
+}
 
 // Site admin routes (city management, user list)
 app.use("/admin", requireSiteAdmin);
@@ -517,6 +584,9 @@ app.post("/operator/next-conversation", async (req, res) => {
       return res.status(403).json({ error: "Not a regular operator" });
     }
 
+    const pausedNext = await pausedReply("regular", { assigned: false });
+    if (pausedNext) return res.json(pausedNext);
+
     // Clean up expired assignments
     await supabase
       .from("message_queue")
@@ -718,6 +788,9 @@ app.get("/stopped/next-conversation", async (req, res) => {
         operator_type: operator.operator_type,
       });
     }
+
+    const pausedStopped = await pausedReply("stopped", { hasConversation: false });
+    if (pausedStopped) return res.json(pausedStopped);
 
     // Get pending stopped conversations (inactive for 48+ hours)
     const { data: pending, error: pendingError } = await supabase
@@ -1222,6 +1295,12 @@ app.post("/operator/assign-next", async (req, res) => {
     if (!operator.is_active) {
       return res.status(403).json({ error: "Account deactivated" });
     }
+
+    const pausedAssign = await pausedReply(operator.operator_type, {
+      assigned: false,
+      hasConversation: false,
+    });
+    if (pausedAssign) return res.json(pausedAssign);
 
     // ============================================
     // REGULAR OPERATOR - Get from message_queue
@@ -2861,6 +2940,9 @@ app.get("/poker/next-user", async (req, res) => {
       return res.status(403).json({ error: "Not authorized as poker" });
     }
 
+    const pausedPoke = await pausedReply("poke", { hasUser: false });
+    if (pausedPoke) return res.json(pausedPoke);
+
     // Check if poker has an assigned user
     const { data: assigned, error: assignedError } = await supabase
       .from("poke_queue")
@@ -3666,10 +3748,13 @@ app.get("/manager/conversations", async (req, res) => {
     };
 
     const hasSearch = search && search.trim() !== "";
+    const convTeam = teamOperatorIds(req);
+    const convTeamSet = convTeam ? new Set(convTeam) : null;
     const needsInMemoryFilter =
       (operator_type && operator_type !== "all") ||
       (country && country !== "all") ||
-      hasSearch;
+      hasSearch ||
+      !!convTeamSet;
 
     let paginatedConversations;
     let totalFiltered;
@@ -3723,7 +3808,7 @@ app.get("/manager/conversations", async (req, res) => {
       // ✅ STEP 4: latest replying operator per conversation (type filter only)
       const conversationOperatorMap = new Map();
       const operatorTypeMap = new Map();
-      if (operator_type && operator_type !== "all") {
+      if ((operator_type && operator_type !== "all") || convTeamSet) {
         const replies = await fetchAllByIds(
           allConversations.map((c) => c.id),
           (chunk) =>
@@ -3759,6 +3844,13 @@ app.get("/manager/conversations", async (req, res) => {
 
       // ✅ STEP 5: apply the filters
       let filtered = allConversations;
+
+      // Team-limited managers: conversations last answered by their team
+      if (convTeamSet) {
+        filtered = filtered.filter((conv) =>
+          convTeamSet.has(conversationOperatorMap.get(conv.id)),
+        );
+      }
 
       if (operator_type && operator_type !== "all") {
         filtered = filtered.filter((conv) => {
@@ -4484,6 +4576,15 @@ app.get("/manager/operators", managerOrAdmin, async (req, res) => {
       query = query.eq("operator_type", operator_type);
     }
 
+    // Team-limited managers only see their own operators
+    const teamIds = teamOperatorIds(req);
+    if (teamIds) {
+      if (!teamIds.length) {
+        return res.json({ operators: [], total: 0, page, totalPages: 0 });
+      }
+      query = query.in("id", teamIds);
+    }
+
     const {
       data: operators,
       error,
@@ -4917,6 +5018,10 @@ app.get("/manager/operator-stats", async (req, res) => {
     const { operator_id, startDate, endDate } = req.query;
     if (!operator_id) {
       return res.status(400).json({ error: "Missing operator_id" });
+    }
+    const statsTeam = teamOperatorIds(req);
+    if (statsTeam && !statsTeam.includes(operator_id)) {
+      return res.status(403).json({ error: "This operator isn't in your team." });
     }
 
     let endIso = null;
@@ -5391,10 +5496,13 @@ app.get("/manager/messages", managerOrAdmin, async (req, res) => {
     };
 
     const hasSearch = search && search.trim() !== "";
+    const msgTeam = teamOperatorIds(req);
+    const msgTeamSet = msgTeam ? new Set(msgTeam) : null;
     const needsInMemoryFilter =
       (operator_type && operator_type !== "all") ||
       (country && country !== "all") ||
-      hasSearch;
+      hasSearch ||
+      !!msgTeamSet;
 
     let pageRows; // message rows for this page, newest first
     let total;
@@ -5500,7 +5608,7 @@ app.get("/manager/messages", managerOrAdmin, async (req, res) => {
         fictionals.forEach((f) => fictionalMap.set(f.id, f));
       }
 
-      if (operator_type && operator_type !== "all") {
+      if ((operator_type && operator_type !== "all") || msgTeamSet) {
         // Needed for every conversation that has user messages
         const userConvIds = [
           ...new Set(
@@ -5529,6 +5637,15 @@ app.get("/manager/messages", managerOrAdmin, async (req, res) => {
       }
 
       let filtered = scanned;
+
+      // Team-limited managers: messages handled by their team
+      if (msgTeamSet) {
+        filtered = filtered.filter((msg) =>
+          msgTeamSet.has(
+            displayOperatorFor(msg, conversationOperatorMap).operator?.id,
+          ),
+        );
+      }
 
       if (operator_type && operator_type !== "all") {
         filtered = filtered.filter(
@@ -6074,6 +6191,11 @@ app.post(
           .json({ error: "Message must be at least 20 characters" });
       }
 
+      const pausedOutreach = await pausedReply("outreach", {});
+      if (pausedOutreach) {
+        return res.status(423).json({ error: pausedOutreach.message, paused: true });
+      }
+
       // Check daily limit (20 per day)
       const today = new Date().toISOString().split("T")[0];
       const { data: dailyCount, error: countError } = await supabase
@@ -6605,6 +6727,18 @@ app.delete("/admin/states/:id", async (req, res) => {
 // PROFILE STUDIO (creators submit, supervisors approve)
 // ==========================
 app.use(createProfileStudioRouter({ supabase, rateLimit, requireRole }));
+
+// ==========================
+// SUPERVISORS: queue pause, manager view limits, staff chat
+// ==========================
+app.use(
+  createSupervisorRouter({
+    supabase,
+    requireRole,
+    rateLimit,
+    data: supervisorData,
+  }),
+);
 
 // ==========================
 // PROFILES LIKING MEMBERS (+ member heartbeat for "on the site")
