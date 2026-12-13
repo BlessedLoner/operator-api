@@ -14,6 +14,7 @@ import { createProfileStudioRouter } from "./src/routes/profileStudio.js";
 import { createProfileLikesRouter } from "./src/routes/profileLikes.js";
 import { createSupervisorRouter } from "./src/routes/supervisor.js";
 import { createOwnerRouter } from "./src/routes/owner.js";
+import { createPresenceRouter } from "./src/routes/presence.js";
 import {
   createSupervisorData,
   capPagedBody,
@@ -6746,6 +6747,7 @@ app.use(createProfileStudioRouter({ supabase, rateLimit, requireRole }));
 // OWNER DASHBOARD (owner role only)
 // ==========================
 app.use(createOwnerRouter({ supabase }));
+app.use(createPresenceRouter({ supabase }));
 
 // ==========================
 // SUPERVISORS: queue pause, manager view limits, staff chat

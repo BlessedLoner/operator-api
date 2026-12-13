@@ -1,0 +1,14 @@
+import { todayStart, countBy } from "../src/routes/presence.js";
+let pass = 0, fail = 0;
+const t = (n, ok) => { ok ? pass++ : (fail++, console.log("FAIL", n)); };
+const now = new Date("2026-12-13T23:30:00Z");
+t("default UTC midnight", todayStart(undefined, now).toISOString() === "2026-12-13T00:00:00.000Z");
+t("Lagos midnight accepted", todayStart("2026-12-13T23:00:00.000Z", now).toISOString() === "2026-12-13T23:00:00.000Z");
+t("US midnight accepted", todayStart("2026-12-13T05:00:00.000Z", now).toISOString() === "2026-12-13T05:00:00.000Z");
+t("future rejected", todayStart("2026-12-14T05:00:00.000Z", now).toISOString() === "2026-12-13T00:00:00.000Z");
+t("too old rejected", todayStart("2026-12-10T00:00:00.000Z", now).toISOString() === "2026-12-13T00:00:00.000Z");
+t("garbage rejected", todayStart("nope", now).toISOString() === "2026-12-13T00:00:00.000Z");
+const c = countBy([{ r: "a" }, { r: "a" }, { r: "b" }, {}], "r");
+t("countBy", c.a === 2 && c.b === 1 && c.unknown === 1);
+console.log(`presence: ${pass} passed, ${fail} failed`);
+if (fail) process.exit(1);
