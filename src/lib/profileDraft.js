@@ -62,40 +62,62 @@ export function isAllowedPhotoUrl(url, storageBase) {
   return url.startsWith(`${storageBase}/storage/v1/object/public/`);
 }
 
-export function cleanProfile(input, { storageBase } = {}) {
+// `keep` (optional): the profile as it is now. When editing an existing
+// profile, values left unchanged are accepted even if they predate these
+// rules (old usernames, outside photo links, long text and so on).
+export function cleanProfile(input, { storageBase, keep } = {}) {
   const src = input && typeof input === "object" ? input : {};
   const errors = [];
   const data = {};
+  const old = keep && typeof keep === "object" ? keep : null;
+  const same = (key, value) => !!old && (old[key] ?? null) === (value ?? null);
 
   for (const [key, limit] of Object.entries(TEXT_LIMITS)) {
     const v = str(src[key]);
+    if (old && v && v === str(old[key])) {
+      data[key] = v; // unchanged: keep as is
+      continue;
+    }
     if (v.length > limit) errors.push(`${key.replace(/_/g, " ")} is too long (max ${limit}).`);
     data[key] = v ? v.slice(0, limit) : null;
   }
 
   if (!data.display_name) errors.push("Username is required.");
-  else if (!validUsername(data.display_name)) {
+  else if (!validUsername(data.display_name) && !same("display_name", data.display_name)) {
     errors.push("Username can use letters, numbers, _ . - only (3-30 characters).");
   }
 
-  if (data.gender && !GENDERS.includes(data.gender)) errors.push("Choose a valid gender.");
-  if (data.looking_for && !LOOKING_FOR.includes(data.looking_for)) {
+  if (data.gender && !GENDERS.includes(data.gender) && !same("gender", data.gender)) {
+    errors.push("Choose a valid gender.");
+  }
+  if (
+    data.looking_for && !LOOKING_FOR.includes(data.looking_for) &&
+    !same("looking_for", data.looking_for)
+  ) {
     errors.push("Choose a valid 'looking for'.");
   }
 
   const country = str(src.country).toUpperCase();
-  if (!COUNTRIES.includes(country)) errors.push("Choose a country.");
+  if (!COUNTRIES.includes(country) && !(old && str(old.country).toUpperCase() === country && country)) {
+    errors.push("Choose a country.");
+  }
   data.country = country || null;
-  if (!data.state) errors.push("Choose a state.");
-  if (!data.city) errors.push("Choose a city.");
+  if (!data.state && !(old && !old.state)) errors.push("Choose a state.");
+  if (!data.city && !(old && !old.city)) errors.push("Choose a city.");
 
   data.age = toInt(src.age);
-  if (data.age === null || Number.isNaN(data.age) || data.age < 18 || data.age > 99) {
+  if (
+    (data.age === null || Number.isNaN(data.age) || data.age < 18 || data.age > 99) &&
+    !(Number.isFinite(data.age) && data.age >= 18 && same("age", data.age))
+  ) {
     errors.push("Age must be between 18 and 99.");
   }
 
   data.height = toInt(src.height);
-  if (Number.isNaN(data.height) || (data.height !== null && (data.height < 48 || data.height > 96))) {
+  if (
+    (Number.isNaN(data.height) || (data.height !== null && (data.height < 48 || data.height > 96))) &&
+    !same("height", data.height)
+  ) {
     errors.push("Choose a valid height.");
   }
 
@@ -137,30 +159,39 @@ export function cleanProfile(input, { storageBase } = {}) {
   if (!data.relationship_goals.length) data.relationship_goals = null;
 
   // Photos
+  const oldPhotos = new Set(Array.isArray(old?.photos) ? old.photos : []);
   data.image_url = str(src.image_url) || null;
-  if (!data.image_url) errors.push("Add a main photo.");
-  else if (!isAllowedPhotoUrl(data.image_url, storageBase)) {
-    errors.push("Main photo must be uploaded through the Studio.");
+  if (!data.image_url) {
+    if (!(old && !old.image_url)) errors.push("Add a main photo.");
+  } else if (!isAllowedPhotoUrl(data.image_url, storageBase) && !same("image_url", data.image_url)) {
+    errors.push("Main photo must be uploaded, not linked from another site.");
   }
 
   const photos = Array.isArray(src.photos) ? src.photos.map(str).filter(Boolean) : [];
-  if (photos.length > MAX_PHOTOS) errors.push(`At most ${MAX_PHOTOS} gallery photos.`);
-  if (photos.some((u) => !isAllowedPhotoUrl(u, storageBase))) {
-    errors.push("Gallery photos must be uploaded through the Studio.");
+  if (photos.length > MAX_PHOTOS && !(old && photos.length <= oldPhotos.size)) {
+    errors.push(`At most ${MAX_PHOTOS} gallery photos.`);
   }
-  data.photos = photos.length ? [...new Set(photos)].slice(0, MAX_PHOTOS) : null;
+  if (photos.some((u) => !isAllowedPhotoUrl(u, storageBase) && !oldPhotos.has(u))) {
+    errors.push("Gallery photos must be uploaded, not linked from another site.");
+  }
+  const galleryCap = old ? Math.max(MAX_PHOTOS, oldPhotos.size) : MAX_PHOTOS;
+  data.photos = photos.length ? [...new Set(photos)].slice(0, galleryCap) : null;
 
-  if (!data.bio) errors.push("Add a short bio.");
+  if (!data.bio && !(old && !old.bio)) errors.push("Add a short bio.");
 
   return { data, errors };
 }
 
-export function cleanPrivatePhotos(input, { storageBase } = {}) {
+// `keep` (optional): the profile's current private photo links, which
+// stay allowed even if they predate the upload-only rule.
+export function cleanPrivatePhotos(input, { storageBase, keep } = {}) {
   const list = Array.isArray(input) ? input.map(str).filter(Boolean) : [];
+  const old = new Set(Array.isArray(keep) ? keep : []);
+  const cap = Math.max(MAX_PRIVATE_PHOTOS, old.size);
   const errors = [];
-  if (list.length > MAX_PRIVATE_PHOTOS) errors.push(`At most ${MAX_PRIVATE_PHOTOS} private photos.`);
-  if (list.some((u) => !isAllowedPhotoUrl(u, storageBase))) {
-    errors.push("Private photos must be uploaded through the Studio.");
+  if (list.length > cap) errors.push(`At most ${MAX_PRIVATE_PHOTOS} private photos.`);
+  if (list.some((u) => !isAllowedPhotoUrl(u, storageBase) && !old.has(u))) {
+    errors.push("Private photos must be uploaded, not linked from another site.");
   }
-  return { photos: [...new Set(list)].slice(0, MAX_PRIVATE_PHOTOS), errors };
+  return { photos: [...new Set(list)].slice(0, cap), errors };
 }

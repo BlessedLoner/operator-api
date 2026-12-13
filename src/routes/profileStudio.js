@@ -53,15 +53,15 @@ export function createProfileStudioRouter({ supabase, rateLimit, requireRole }) 
   });
 
   // Is this username free? (live profiles + other open drafts)
-  async function nameTaken(name, ignoreDraftId) {
+  async function nameTaken(name, ignoreDraftId, ignoreProfileId) {
     const pattern = likeExact(name);
     const { data: live, error: liveErr } = await supabase
       .from("fictional_profiles")
       .select("id")
       .ilike("display_name", pattern)
-      .limit(1);
+      .limit(2);
     if (liveErr) throw liveErr;
-    if (live?.length) return true;
+    if ((live || []).some((p) => p.id !== ignoreProfileId)) return true;
 
     let q = supabase
       .from("profile_drafts")
@@ -403,6 +403,173 @@ export function createProfileStudioRouter({ supabase, rateLimit, requireRole }) 
     } catch (err) {
       console.error("Approve error:", err.message);
       res.status(500).json({ error: "Could not approve the profile." });
+    }
+  });
+
+  // ---------------- SITE ADMIN (partners) ----------------
+  // Admins on the StripPals site create and edit live profiles directly
+  // (no review), using the same rules as the Studio. requireSiteAdmin
+  // guards every /admin path.
+
+  const ADMIN_STATUSES = ["active", "inactive", "pending"];
+
+  function adminStatus(value, current) {
+    const v = String(value || "").trim().toLowerCase();
+    if (ADMIN_STATUSES.includes(v)) return v;
+    return current || "active";
+  }
+
+  router.get("/admin/fictional-profiles/check-name", async (req, res) => {
+    try {
+      const name = String(req.query.name || "").trim();
+      const id = String(req.query.profile_id || "") || null;
+      if (!name) return res.json({ available: false, valid: false });
+      let valid = validUsername(name);
+      if (!valid && id) {
+        // An older username that is not being changed is fine
+        const { data } = await supabase
+          .from("fictional_profiles")
+          .select("display_name")
+          .eq("id", id)
+          .maybeSingle();
+        valid = data?.display_name === name;
+      }
+      const taken = await nameTaken(name, null, id);
+      res.json({ available: !taken, valid });
+    } catch (err) {
+      console.error("Admin check-name error:", err.message);
+      res.status(500).json({ error: "Could not check the username." });
+    }
+  });
+
+  router.post("/admin/fictional-profiles", async (req, res) => {
+    try {
+      const profile = cleanProfile(req.body?.data, { storageBase });
+      const priv = cleanPrivatePhotos(req.body?.private_photos, { storageBase });
+      const errors = [...profile.errors, ...priv.errors];
+      if (errors.length) return res.status(400).json({ error: errors[0], errors });
+      if (await nameTaken(profile.data.display_name)) {
+        return res.status(409).json({ error: "This username is already taken." });
+      }
+
+      const now = new Date().toISOString();
+      const { data: live, error } = await supabase
+        .from("fictional_profiles")
+        .insert({
+          ...profile.data,
+          profile_status: adminStatus(req.body?.data?.profile_status),
+          is_deleted: false,
+          created_by_admin: req.authUser.id,
+          last_edited_by_admin: req.authUser.id,
+          last_edited_at: now,
+        })
+        .select("id")
+        .single();
+      if (error) throw error;
+
+      if (priv.photos.length) {
+        const { error: photoErr } = await supabase.from("fictional_private_photos").insert(
+          priv.photos.map((url, i) => ({
+            fictional_profile_id: live.id,
+            image_url: url,
+            display_order: i,
+          })),
+        );
+        if (photoErr) {
+          console.error("Admin private photos error:", photoErr.message);
+          return res.json({
+            success: true,
+            profile_id: live.id,
+            warning: "Profile saved, but the private photos could not be saved. Edit it to try again.",
+          });
+        }
+      }
+      res.json({ success: true, profile_id: live.id });
+    } catch (err) {
+      console.error("Admin create profile error:", err.message);
+      res.status(500).json({ error: "Could not create the profile." });
+    }
+  });
+
+  router.put("/admin/fictional-profiles/:id", async (req, res) => {
+    try {
+      const { data: current, error: loadErr } = await supabase
+        .from("fictional_profiles")
+        .select("*")
+        .eq("id", req.params.id)
+        .maybeSingle();
+      if (loadErr) throw loadErr;
+      if (!current) return res.status(404).json({ error: "Profile not found." });
+
+      const { data: oldPrivate, error: privErr } = await supabase
+        .from("fictional_private_photos")
+        .select("image_url")
+        .eq("fictional_profile_id", current.id);
+      if (privErr) throw privErr;
+
+      const replacePrivate = Array.isArray(req.body?.private_photos);
+      const profile = cleanProfile(req.body?.data, { storageBase, keep: current });
+      const priv = replacePrivate
+        ? cleanPrivatePhotos(req.body.private_photos, {
+            storageBase,
+            keep: (oldPrivate || []).map((p) => p.image_url),
+          })
+        : { photos: [], errors: [] };
+      const errors = [...profile.errors, ...priv.errors];
+      if (errors.length) return res.status(400).json({ error: errors[0], errors });
+      if (await nameTaken(profile.data.display_name, null, current.id)) {
+        return res.status(409).json({ error: "This username is already taken." });
+      }
+
+      const { error: updErr } = await supabase
+        .from("fictional_profiles")
+        .update({
+          ...profile.data,
+          profile_status: adminStatus(req.body?.data?.profile_status, current.profile_status),
+          last_edited_by_admin: req.authUser.id,
+          last_edited_at: new Date().toISOString(),
+        })
+        .eq("id", current.id);
+      if (updErr) throw updErr;
+
+      if (replacePrivate) {
+        const oldUrls = (oldPrivate || []).map((p) => p.image_url);
+        const changed =
+          oldUrls.length !== priv.photos.length ||
+          oldUrls.some((u, i) => u !== priv.photos[i]);
+        if (changed) {
+          // Insert the new set first, then remove the old rows, so a
+          // failure never leaves the profile with no private photos
+          const { data: before } = await supabase
+            .from("fictional_private_photos")
+            .select("id")
+            .eq("fictional_profile_id", current.id);
+          if (priv.photos.length) {
+            const { error: insErr } = await supabase.from("fictional_private_photos").insert(
+              priv.photos.map((url, i) => ({
+                fictional_profile_id: current.id,
+                image_url: url,
+                display_order: i,
+              })),
+            );
+            if (insErr) {
+              console.error("Admin private photos error:", insErr.message);
+              return res.json({
+                success: true,
+                warning: "Profile saved, but the private photos could not be updated.",
+              });
+            }
+          }
+          const oldIds = (before || []).map((r) => r.id);
+          if (oldIds.length) {
+            await supabase.from("fictional_private_photos").delete().in("id", oldIds);
+          }
+        }
+      }
+      res.json({ success: true, profile_id: current.id });
+    } catch (err) {
+      console.error("Admin update profile error:", err.message);
+      res.status(500).json({ error: "Could not save the profile." });
     }
   });
 
