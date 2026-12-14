@@ -807,55 +807,77 @@ app.get("/stopped/next-conversation", async (req, res) => {
     const pausedStopped = await pausedReply("stopped", { hasConversation: false });
     if (pausedStopped) return res.json(pausedStopped);
 
-    // Get pending stopped conversations (inactive for 48+ hours)
-    const { data: pending, error: pendingError } = await supabase
-      .from("stopped_queue")
-      .select(
-        `
+    const STOPPED_SELECT = `
         *,
         user_profiles!inner (*),
         fictional_profiles!inner (*)
-      `,
-      )
-      .eq("status", "pending")
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
+      `;
 
-    if (pendingError) throw pendingError;
-
-    if (!pending) {
+    // Already holding one? Give the same one back (refresh, second tab)
+    const { data: mine, error: mineError } = await supabase
+      .from("stopped_queue")
+      .select(STOPPED_SELECT)
+      .eq("assigned_operator_id", operator_id)
+      .eq("status", "assigned")
+      .gte("expires_at", new Date().toISOString())
+      .order("assigned_at", { ascending: true })
+      .limit(1);
+    if (mineError) throw mineError;
+    if (mine?.length) {
+      const held = mine[0];
       return res.json({
-        hasConversation: false,
-        message: "No stopped conversations available",
+        hasConversation: true,
+        queueId: held.id,
+        conversationId: held.conversation_id,
+        userProfile: held.user_profiles,
+        fictionalProfile: held.fictional_profiles,
+        expiresAt: held.expires_at,
       });
     }
 
-    // Assign to this operator with 5-minute lock
-    const expiresAt = new Date();
-    expiresAt.setMinutes(expiresAt.getMinutes() + 5);
-
-    const { data: updated, error: updateError } = await supabase
+    // Get pending stopped conversations (inactive for 48+ hours)
+    const { data: candidates, error: pendingError } = await supabase
       .from("stopped_queue")
-      .update({
-        status: "assigned",
-        assigned_operator_id: operator_id,
-        assigned_at: new Date().toISOString(),
-        expires_at: expiresAt.toISOString(),
-      })
-      .eq("id", pending.id)
-      .select()
-      .single();
+      .select(STOPPED_SELECT)
+      .eq("status", "pending")
+      .order("created_at", { ascending: true })
+      .limit(5);
 
-    if (updateError) throw updateError;
+    if (pendingError) throw pendingError;
+
+    // Claim the first one still waiting; another operator may win a race
+    for (const pending of candidates || []) {
+      const expiresAt = new Date();
+      expiresAt.setMinutes(expiresAt.getMinutes() + 5);
+
+      const { data: rows, error: updateError } = await supabase
+        .from("stopped_queue")
+        .update({
+          status: "assigned",
+          assigned_operator_id: operator_id,
+          assigned_at: new Date().toISOString(),
+          expires_at: expiresAt.toISOString(),
+        })
+        .eq("id", pending.id)
+        .eq("status", "pending")
+        .select();
+
+      if (updateError) throw updateError;
+      if (!rows?.length) continue;
+
+      return res.json({
+        hasConversation: true,
+        queueId: rows[0].id,
+        conversationId: rows[0].conversation_id,
+        userProfile: pending.user_profiles,
+        fictionalProfile: pending.fictional_profiles,
+        expiresAt: expiresAt.toISOString(),
+      });
+    }
 
     res.json({
-      hasConversation: true,
-      queueId: updated.id,
-      conversationId: updated.conversation_id,
-      userProfile: pending.user_profiles,
-      fictionalProfile: pending.fictional_profiles,
-      expiresAt: expiresAt.toISOString(),
+      hasConversation: false,
+      message: "No stopped conversations available",
     });
   } catch (err) {
     console.error("Stopped next conversation error:", err);
@@ -1103,6 +1125,7 @@ app.get("/operator/current-message", async (req, res) => {
         assigned_operator_id: null,
         assigned_at: null,
         expires_at: null,
+        conversation_assigned: false, // otherwise it is never handed out again
       })
       .eq("assigned_operator_id", operator_id)
       .eq("status", "assigned")
@@ -1500,8 +1523,8 @@ app.post("/operator/assign-next", async (req, res) => {
       const expiresAt = new Date();
       expiresAt.setMinutes(expiresAt.getMinutes() + 5);
 
-      // Assign this message to the operator
-      const { data: updated, error: updateError } = await supabase
+      // Assign this message to the operator (only if it is still waiting)
+      const { data: claimedRows, error: updateError } = await supabase
         .from("message_queue")
         .update({
           status: "assigned",
@@ -1512,10 +1535,14 @@ app.post("/operator/assign-next", async (req, res) => {
         })
         .eq("id", selectedMessage.id)
         .eq("status", "pending")
-        .select()
-        .single();
+        .select();
 
       if (updateError) throw updateError;
+      const updated = claimedRows?.[0];
+      if (!updated) {
+        // Another operator took it a moment ago; the waiting room asks again
+        return res.json({ assigned: false, message: "No messages available" });
+      }
 
       // Save active operator/device ownership
       const { data: conversationUpdate, error: conversationUpdateError } =
@@ -1617,19 +1644,23 @@ app.post("/operator/assign-next", async (req, res) => {
       const expiresAt = new Date();
       expiresAt.setMinutes(expiresAt.getMinutes() + 10); // pokers get 10 minutes
 
-      const { data: updated, error: updateError } = await supabase
+      const { data: pokeRows, error: updateError } = await supabase
         .from("poke_queue")
         .update({
           status: "assigned",
-          assigned_operator_id: operator_id,
+          assigned_poker_id: operator_id,
           assigned_at: new Date().toISOString(),
           expires_at: expiresAt.toISOString(),
         })
         .eq("id", pendingUser.id)
-        .select()
-        .single();
+        .eq("status", "pending")
+        .select();
 
       if (updateError) throw updateError;
+      const updated = pokeRows?.[0];
+      if (!updated) {
+        return res.json({ assigned: false, message: "No new users available" });
+      }
 
       const { data: userProfile } = await supabase
         .from("user_profiles")
@@ -1727,69 +1758,178 @@ app.post("/operator/assign-next", async (req, res) => {
   }
 });
 
+// ==========================
+// QUEUE HOLDS
+// ==========================
+// A send only goes out if the operator still holds the work. Holds are
+// closed in one database step, so a second tab, device or double click
+// can never send the same reply twice.
+
+const HOLD_LOST = {
+  error: "Your time on this message ran out, so it went back to the queue.",
+  hold_lost: true,
+};
+
+async function liveRegularHold(queueId, conversationId, operatorId) {
+  const { data } = await supabase
+    .from("message_queue")
+    .select("id, conversation_id, assigned_at, expires_at")
+    .eq("id", queueId)
+    .eq("conversation_id", conversationId)
+    .eq("assigned_operator_id", operatorId)
+    .eq("status", "assigned")
+    .gte("expires_at", new Date().toISOString())
+    .maybeSingle();
+  return data || null;
+}
+
+async function profilePhotoByUrl(fictionalProfileId, imageUrl) {
+  if (!fictionalProfileId || !imageUrl) return null;
+  const { data } = await supabase
+    .from("fictional_private_photos")
+    .select("id, image_url")
+    .eq("fictional_profile_id", fictionalProfileId)
+    .eq("image_url", imageUrl)
+    .limit(1);
+  return data?.[0] || null;
+}
+
+async function requeueIfUnanswered(conversationId, queueId, since) {
+  try {
+    let q = supabase
+      .from("messages")
+      .select("id")
+      .eq("conversation_id", conversationId)
+      .eq("sender_type", "real_user")
+      .eq("is_read", false)
+      .order("created_at", { ascending: false })
+      .limit(1);
+    if (since) q = q.gt("created_at", since);
+    const { data: unread } = await q;
+    if (!unread?.length) return;
+
+    const { data: open } = await supabase
+      .from("message_queue")
+      .select("id")
+      .eq("conversation_id", conversationId)
+      .in("status", ["pending", "assigned"])
+      .limit(1);
+    if (open?.length) return; // already waiting for an operator
+
+    await supabase
+      .from("message_queue")
+      .update({
+        status: "pending",
+        message_id: unread[0].id,
+        assigned_operator_id: null,
+        assigned_at: null,
+        expires_at: null,
+        conversation_assigned: false,
+      })
+      .eq("id", queueId)
+      .eq("status", "completed");
+  } catch (err) {
+    console.error("Requeue check error:", err.message);
+  }
+}
+
+// May this operator send into this conversation right now? Either they
+// hold it (regular or stopped work), or they sent a message in it in the
+// last few minutes (photos after a reply, outreach or poke message).
+const RECENT_SEND_MS = 5 * 60 * 1000;
+async function canSendInto(conversationId, operatorId) {
+  const now = new Date().toISOString();
+  const [regular, stopped, recent] = await Promise.all([
+    supabase
+      .from("message_queue")
+      .select("id")
+      .eq("conversation_id", conversationId)
+      .eq("assigned_operator_id", operatorId)
+      .eq("status", "assigned")
+      .gte("expires_at", now)
+      .limit(1),
+    supabase
+      .from("stopped_queue")
+      .select("id")
+      .eq("conversation_id", conversationId)
+      .eq("assigned_operator_id", operatorId)
+      .eq("status", "assigned")
+      .gte("expires_at", now)
+      .limit(1),
+    supabase
+      .from("messages")
+      .select("id")
+      .eq("conversation_id", conversationId)
+      .eq("operator_id", operatorId)
+      .gte("created_at", new Date(Date.now() - RECENT_SEND_MS).toISOString())
+      .limit(1),
+  ]);
+  return !!(regular.data?.length || stopped.data?.length || recent.data?.length);
+}
+
 app.post("/operator/send-reply", async (req, res) => {
   try {
-    const {
-      queue_id,
-      conversation_id,
-      fictional_profile_id,
-      content,
-      operator_id,
-      device_id,
-    } = req.body;
+    const { queue_id, conversation_id, device_id } = req.body;
+    const operator_id = req.operator.id;
+    const content = typeof req.body.content === "string" ? req.body.content : "";
 
-    // ✅ Drop any attached photo while photo sending is paused
-    const image_url = PRIVATE_PHOTOS_ENABLED ? req.body.image_url : null;
+    // Drop any attached photo while photo sending is paused
+    const image_url = PRIVATE_PHOTOS_ENABLED ? req.body.image_url || null : null;
 
-    console.log("📨 Send reply request:", {
-      queue_id,
-      conversation_id,
-      hasImage: !!image_url,
-      contentLength: content?.length,
-    });
-
-    if (
-      !queue_id ||
-      !conversation_id ||
-      !fictional_profile_id ||
-      !operator_id
-    ) {
+    if (!queue_id || !conversation_id) {
       return res.status(400).json({ error: "Missing required fields" });
     }
-
-    // Allow sending if there's an image OR text (not both required)
     if (!content && !image_url) {
-      return res
-        .status(400)
-        .json({ error: "Either content or image is required" });
+      return res.status(400).json({ error: "Either content or image is required" });
     }
-
-    // If text is provided, check minimum length
     if (content && content.length < 20) {
-      return res
-        .status(400)
-        .json({ error: "Message must be at least 20 characters" });
+      return res.status(400).json({ error: "Message must be at least 20 characters" });
     }
 
-    // ✅ STEP 1: Get conversation details
+    // 1. The operator must still hold this message (not expired, not
+    //    taken back by the queue and given to someone else)
+    const hold = await liveRegularHold(queue_id, conversation_id, operator_id);
+    if (!hold) return res.status(409).json(HOLD_LOST);
+
+    // 2. Sender and member come from the conversation, never the request
     const { data: conversation, error: conversationError } = await supabase
       .from("conversations")
-      .select("active_operator_id, active_operator_device, active_operator_at")
+      .select("id, fictional_profile_id, active_operator_id, active_operator_device")
       .eq("id", conversation_id)
       .single();
+    if (conversationError || !conversation) {
+      return res.status(404).json({ error: "Conversation not found." });
+    }
+    const fictional_profile_id = conversation.fictional_profile_id;
 
-    // ✅ STEP 2: Validate operator message BEFORE sending
+    // 3. Same account open on another device/tab that took the hold over
+    if (
+      conversation.active_operator_id === operator_id &&
+      conversation.active_operator_device &&
+      device_id &&
+      conversation.active_operator_device !== device_id
+    ) {
+      return res.status(409).json({
+        error:
+          "This conversation is already active on another device/tab for this operator account.",
+        duplicate_device: true,
+      });
+    }
+
+    // 4. A photo must be one of this profile's private photos
+    let photo = null;
+    if (image_url) {
+      photo = await profilePhotoByUrl(fictional_profile_id, image_url);
+      if (!photo) {
+        return res.status(400).json({ error: "That photo does not belong to this profile." });
+      }
+    }
+
+    // 5. Contact-detail check
     if (content) {
-      const { isBlocked, canSend } = await validateOperatorMessage(
-        supabase,
-        content,
-        operator_id,
-      );
-
+      const { canSend } = await validateOperatorMessage(supabase, content, operator_id);
       if (!canSend) {
-        console.log(`🚨 OPERATOR VIOLATION: Operator ${operator_id} blocked`);
-
-        // 1. Release the queue item back to pending
+        console.log(`OPERATOR VIOLATION: Operator ${operator_id} blocked`);
         await supabase
           .from("message_queue")
           .update({
@@ -1801,168 +1941,113 @@ app.post("/operator/send-reply", async (req, res) => {
           })
           .eq("id", queue_id)
           .eq("status", "assigned");
-
-        // 2. Clear conversation ownership
         await supabase
           .from("conversations")
-          .update({
-            active_operator_id: null,
-            active_operator_device: null,
-            active_operator_at: null,
-          })
+          .update({ active_operator_id: null, active_operator_device: null, active_operator_at: null })
           .eq("id", conversation_id);
-
-        // 3. Logout operator
         await supabase
           .from("operator_sessions")
           .update({ status: "offline" })
           .eq("operator_id", operator_id);
-
         return res.status(403).json({
-          error:
-            "Message blocked - contact information detected. Your account has been flagged.",
+          error: "Message blocked - contact information detected. Your account has been flagged.",
           logout: true,
           message_blocked: true,
         });
       }
     }
 
-    if (conversationError) {
-      console.error("❌ Ownership check error:", conversationError);
-      return res.status(500).json({
-        error: "Failed to validate conversation ownership",
-      });
-    }
-
-    // ✅ STEP 3: Check if the operator actually has an active assignment
-    const { data: activeQueue, error: queueCheckError } = await supabase
+    // 6. Claim: close the hold in one step. Only one request (tab, device
+    //    or double click) can win this; the others get "time ran out".
+    const { data: claimed, error: claimErr } = await supabase
       .from("message_queue")
-      .select("id, expires_at")
+      .update({ status: "completed", conversation_assigned: false })
+      .eq("id", queue_id)
       .eq("conversation_id", conversation_id)
       .eq("assigned_operator_id", operator_id)
       .eq("status", "assigned")
       .gte("expires_at", new Date().toISOString())
-      .maybeSingle();
+      .select("id");
+    if (claimErr) throw claimErr;
+    if (!claimed?.length) return res.status(409).json(HOLD_LOST);
 
-    // If no active queue assignment, release ownership and allow
-    if (!activeQueue) {
-      console.log("⚠️ No active queue assignment found, releasing ownership");
-      await supabase
-        .from("conversations")
-        .update({
-          active_operator_id: null,
-          active_operator_device: null,
-          active_operator_at: null,
-        })
-        .eq("id", conversation_id);
-    }
-
-    // ✅ STEP 4: Device validation - ONLY check if there's an active queue AND device is set
-    if (
-      activeQueue && // Only check if there's an active assignment
-      conversation.active_operator_id === operator_id &&
-      conversation.active_operator_device !== null && // Only check if device is set
-      conversation.active_operator_device !== device_id
-    ) {
-      console.log("🚫 Duplicate device blocked:", {
-        activeDevice: conversation.active_operator_device,
-        currentDevice: device_id,
-        operator: operator_id,
-        queueId: activeQueue.id,
-      });
-
-      return res.status(409).json({
-        error:
-          "This conversation is already active on another device/tab for this operator account.",
-        duplicate_device: true,
-        active_device: conversation.active_operator_device,
-      });
-    }
-
-    // ✅ If we got here, the operator can send the reply
-    console.log("✅ Device validation passed, proceeding with reply");
-
-    // ✅ Insert ONE message with both content and image_url
+    // 7. Send
     const { data: message, error: insertError } = await supabase
       .from("messages")
       .insert({
-        conversation_id: conversation_id,
+        conversation_id,
         sender_type: "fictional",
         sender_fictional_id: fictional_profile_id,
         content: content || null,
-        image_url: image_url || null,
+        image_url: photo ? photo.image_url : null,
         direction: "fictional_to_user",
         credit_cost: 0,
-        operator_id: operator_id,
+        operator_id,
       })
       .select()
       .single();
 
     if (insertError) {
-      console.error("❌ Insert error:", insertError);
-      return res.status(500).json({ error: insertError.message });
+      // Give the hold back so the operator can try again
+      await supabase
+        .from("message_queue")
+        .update({ status: "assigned", conversation_assigned: true })
+        .eq("id", queue_id)
+        .eq("status", "completed");
+      console.error("Insert error:", insertError);
+      return res.status(500).json({ error: "Could not send the message. Please try again." });
     }
 
-    console.log("✅ Message inserted:", message.id);
-
-    // If this was a photo from fictional_private_photos, log it
-    if (image_url) {
-      const { data: photo } = await supabase
-        .from("fictional_private_photos")
-        .select("id")
-        .eq("image_url", image_url)
-        .maybeSingle();
-
-      if (photo) {
-        await supabase.from("photo_sent_log").insert({
-          photo_id: photo.id,
-          conversation_id: conversation_id,
-          sent_by_operator_id: operator_id,
-          message_id: message.id,
-          sent_at: new Date().toISOString(),
-        });
-      }
+    if (photo) {
+      await supabase.from("photo_sent_log").insert({
+        photo_id: photo.id,
+        conversation_id,
+        sent_by_operator_id: operator_id,
+        message_id: message.id,
+        sent_at: new Date().toISOString(),
+      });
     }
 
-    // Update conversation last message
+    // 8. Tidy up
     await supabase
       .from("conversations")
       .update({
         last_message_at: message.created_at,
         last_message_sender_id: fictional_profile_id,
-        last_message_preview: content
-          ? content.substring(0, 50)
-          : "📷 Sent a photo",
+        last_message_preview: content ? content.substring(0, 50) : "📷 Sent a photo",
+        active_operator_id: null,
+        active_operator_device: null,
+        active_operator_at: null,
       })
       .eq("id", conversation_id);
 
-    // Mark user messages as read
+    // Only the messages the operator was given count as answered; anything
+    // the member sent after the hold started stays unread for the next one
     await supabase
       .from("messages")
       .update({ is_read: true })
       .eq("conversation_id", conversation_id)
-      .eq("sender_type", "real_user");
+      .eq("sender_type", "real_user")
+      .eq("is_read", false)
+      .lte("created_at", hold.assigned_at || message.created_at);
 
-    // ✅ Complete queue assignment after operator replies
-    const { error: queueError } = await supabase
+    // Queue entries for the messages just answered (flagged when the hold
+    // started) are done too, so they don't sit in the queue forever
+    await supabase
       .from("message_queue")
-      .update({
-        status: "completed",
-        assigned_operator_id: null,
-        assigned_at: null,
-        expires_at: null,
-        conversation_assigned: false,
-      })
-      .eq("id", queue_id);
+      .update({ status: "completed", conversation_assigned: false })
+      .eq("conversation_id", conversation_id)
+      .eq("status", "pending")
+      .eq("conversation_assigned", true);
 
-    if (queueError) {
-      console.error("❌ Queue completion error:", queueError);
-    }
+    // If the member wrote again while the operator was typing and nothing
+    // is queued for those messages, put the conversation back in the queue
+    await requeueIfUnanswered(conversation_id, queue_id, hold.assigned_at);
 
     res.json({ success: true, message });
   } catch (err) {
-    console.error("❌ Send reply error:", err);
-    res.status(500).json({ error: err.message });
+    console.error("Send reply error:", err);
+    res.status(500).json({ error: "Could not send the message. Please try again." });
   }
 });
 
@@ -1970,7 +2055,8 @@ app.post("/operator/send-reply", async (req, res) => {
 // Release a message back to the queue (when operator stops chatting or logs out)
 app.post("/operator/release-message", async (req, res) => {
   try {
-    const { queue_id, operator_id } = req.body;
+    const { queue_id } = req.body;
+    const operator_id = req.operator.id;
 
     if (!queue_id) {
       return res.status(400).json({ error: "Missing queue_id" });
@@ -1992,6 +2078,7 @@ app.post("/operator/release-message", async (req, res) => {
         conversation_assigned: false,
       })
       .eq("id", queue_id)
+      .eq("assigned_operator_id", operator_id)
       .eq("status", "assigned")
       .select();
 
@@ -2014,6 +2101,7 @@ app.post("/operator/release-message", async (req, res) => {
           expires_at: null,
         })
         .eq("id", queue_id)
+        .eq("assigned_operator_id", operator_id)
         .eq("status", "assigned")
         .select();
 
@@ -2037,6 +2125,7 @@ app.post("/operator/release-message", async (req, res) => {
           expires_at: null,
         })
         .eq("id", queue_id)
+        .eq("assigned_poker_id", operator_id)
         .eq("status", "assigned")
         .select();
 
@@ -2308,16 +2397,26 @@ app.post("/operator/send-photo", async (req, res) => {
       return res.status(403).json({ error: PHOTOS_PAUSED_MESSAGE });
     }
 
-    const { photo_id, conversation_id, fictional_profile_id, operator_id } =
-      req.body;
+    const { photo_id, conversation_id } = req.body;
+    const operator_id = req.operator.id;
 
-    if (
-      !photo_id ||
-      !conversation_id ||
-      !fictional_profile_id ||
-      !operator_id
-    ) {
+    if (!photo_id || !conversation_id) {
       return res.status(400).json({ error: "Missing required fields" });
+    }
+
+    // The sender is the conversation's profile, never the request's
+    const { data: conv, error: convErr } = await supabase
+      .from("conversations")
+      .select("id, fictional_profile_id")
+      .eq("id", conversation_id)
+      .maybeSingle();
+    if (convErr) throw convErr;
+    if (!conv) return res.status(404).json({ error: "Conversation not found." });
+    const fictional_profile_id = conv.fictional_profile_id;
+
+    // Only an operator working this conversation right now may send
+    if (!(await canSendInto(conversation_id, operator_id))) {
+      return res.status(409).json(HOLD_LOST);
     }
 
     // Check if photo was already sent to this conversation
@@ -2336,14 +2435,18 @@ app.post("/operator/send-photo", async (req, res) => {
       });
     }
 
-    // Get the photo URL
+    // The photo must be one of this profile's private photos
     const { data: photo, error: photoError } = await supabase
       .from("fictional_private_photos")
       .select("image_url")
       .eq("id", photo_id)
-      .single();
+      .eq("fictional_profile_id", fictional_profile_id)
+      .maybeSingle();
 
     if (photoError) throw photoError;
+    if (!photo) {
+      return res.status(400).json({ error: "That photo does not belong to this profile." });
+    }
 
     // Insert message with image
     const { data: message, error: insertError } = await supabase
@@ -3083,23 +3186,54 @@ app.get("/poker/next-user", async (req, res) => {
 // Send flirt message from poker
 app.post("/poker/send-flirt", async (req, res) => {
   try {
-    const {
-      queue_id,
-      user_profile_id,
-      fictional_profile_id,
-      content,
-      operator_id,
-    } = req.body;
+    const { queue_id, fictional_profile_id } = req.body;
+    const operator_id = req.operator.id;
+    const content = typeof req.body.content === "string" ? req.body.content.trim() : "";
 
-    if (
-      !queue_id ||
-      !user_profile_id ||
-      !fictional_profile_id ||
-      !content ||
-      !operator_id
-    ) {
+    if (!queue_id || !fictional_profile_id || !content) {
       return res.status(400).json({ error: "Missing required fields" });
     }
+
+    // The profile must be a live one
+    const { data: fp, error: fpErr } = await supabase
+      .from("fictional_profiles")
+      .select("id, is_deleted")
+      .eq("id", fictional_profile_id)
+      .maybeSingle();
+    if (fpErr) throw fpErr;
+    if (!fp || fp.is_deleted) {
+      return res.status(400).json({ error: "That profile is not available." });
+    }
+
+    const { canSend } = await validateOperatorMessage(supabase, content, operator_id);
+    if (!canSend) {
+      return res.status(403).json({
+        error: "Message blocked - contact information detected. Your account has been flagged.",
+        logout: true,
+        message_blocked: true,
+      });
+    }
+
+    // Claim: close this poker's hold in one step. The member comes from
+    // the held queue item, never the request. A second tab, double click
+    // or an expired hold gets "time ran out".
+    const { data: pokeClaim, error: pokeClaimErr } = await supabase
+      .from("poke_queue")
+      .update({ status: "completed" })
+      .eq("id", queue_id)
+      .eq("assigned_poker_id", operator_id)
+      .eq("status", "assigned")
+      .gte("expires_at", new Date().toISOString())
+      .select("id, user_profile_id");
+    if (pokeClaimErr) throw pokeClaimErr;
+    if (!pokeClaim?.length) return res.status(409).json(HOLD_LOST);
+    const user_profile_id = pokeClaim[0].user_profile_id;
+    const releasePoke = () =>
+      supabase
+        .from("poke_queue")
+        .update({ status: "assigned" })
+        .eq("id", queue_id)
+        .eq("status", "completed");
 
     // ✅ Use service role client to bypass RLS
     // supabase is already initialized with SERVICE_ROLE_KEY at the top of your index.js
@@ -3136,6 +3270,7 @@ app.post("/poker/send-flirt", async (req, res) => {
 
       if (convError) {
         console.error("❌ Conversation creation error:", convError);
+        await releasePoke();
         throw convError;
       }
 
@@ -3162,6 +3297,7 @@ app.post("/poker/send-flirt", async (req, res) => {
 
     if (insertError) {
       console.error("❌ Message insert error:", insertError);
+      await releasePoke();
       throw insertError;
     }
 
@@ -3242,16 +3378,7 @@ app.post("/poker/send-flirt", async (req, res) => {
     // Wait - actually for a flirt message, we want it to show as UNREAD for the user
     // So we DON'T mark it as read for the user (they haven't seen it yet)
 
-    // Mark queue as completed
-    const { error: queueError } = await supabase
-      .from("poke_queue")
-      .update({ status: "completed" })
-      .eq("id", queue_id);
-
-    if (queueError) {
-      console.error("❌ Queue update error:", queueError);
-      // Don't throw, just log - the message was sent successfully
-    }
+    // (The poke queue item was already marked completed by the claim above.)
 
     res.json({
       success: true,
@@ -3288,6 +3415,7 @@ app.post("/poker/release-user", async (req, res) => {
         expires_at: null,
       })
       .eq("id", queue_id)
+      .eq("assigned_poker_id", req.operator.id)
       .eq("status", "assigned")
       .select();
 
@@ -3315,31 +3443,65 @@ app.post("/poker/release-user", async (req, res) => {
 // Send re-engagement message from stopped operator
 app.post("/stopped/send-message", async (req, res) => {
   try {
-    const {
-      queue_id,
-      conversation_id,
-      fictional_profile_id,
-      content,
-      operator_id,
-    } = req.body;
+    const { queue_id, conversation_id } = req.body;
+    const operator_id = req.operator.id;
+    const content = typeof req.body.content === "string" ? req.body.content : "";
 
-    // ✅ Drop any attached photo while photo sending is paused
-    const image_url = PRIVATE_PHOTOS_ENABLED ? req.body.image_url : null;
+    // Drop any attached photo while photo sending is paused
+    const image_url = PRIVATE_PHOTOS_ENABLED ? req.body.image_url || null : null;
 
-    if (
-      !queue_id ||
-      !conversation_id ||
-      !fictional_profile_id ||
-      !content ||
-      !operator_id
-    ) {
+    if (!queue_id || !conversation_id || !content) {
       return res.status(400).json({
         error: "Missing required fields",
       });
     }
 
+    // Sender comes from the conversation, never the request
+    const { data: conv, error: convErr } = await supabase
+      .from("conversations")
+      .select("id, fictional_profile_id")
+      .eq("id", conversation_id)
+      .maybeSingle();
+    if (convErr) throw convErr;
+    if (!conv) return res.status(404).json({ error: "Conversation not found." });
+    const fictional_profile_id = conv.fictional_profile_id;
+
+    let photo = null;
+    if (image_url) {
+      photo = await profilePhotoByUrl(fictional_profile_id, image_url);
+      if (!photo) {
+        return res.status(400).json({ error: "That photo does not belong to this profile." });
+      }
+    }
+
+    const { canSend } = await validateOperatorMessage(supabase, content, operator_id);
+    if (!canSend) {
+      return res.status(403).json({
+        error: "Message blocked - contact information detected. Your account has been flagged.",
+        logout: true,
+        message_blocked: true,
+      });
+    }
+
     // ------------------------------------------------------------
-    // 1. Insert the stopped/re-engagement message
+    // 1. Claim: take the stopped item off the queue in one step. Only
+    //    the operator holding it (not expired) can; a second tab or
+    //    double click gets "time ran out".
+    // ------------------------------------------------------------
+    const { data: claimedRows, error: claimErr } = await supabase
+      .from("stopped_queue")
+      .delete()
+      .eq("id", queue_id)
+      .eq("conversation_id", conversation_id)
+      .eq("assigned_operator_id", operator_id)
+      .eq("status", "assigned")
+      .gte("expires_at", new Date().toISOString())
+      .select();
+    if (claimErr) throw claimErr;
+    if (!claimedRows?.length) return res.status(409).json(HOLD_LOST);
+
+    // ------------------------------------------------------------
+    // 2. Insert the stopped/re-engagement message
     // ------------------------------------------------------------
     const { data: message, error: insertError } = await supabase
       .from("messages")
@@ -3348,7 +3510,7 @@ app.post("/stopped/send-message", async (req, res) => {
         sender_type: "fictional",
         sender_fictional_id: fictional_profile_id,
         content: content,
-        image_url: image_url || null,
+        image_url: photo ? photo.image_url : null,
         direction: "fictional_to_user",
         credit_cost: 0,
         operator_id: operator_id,
@@ -3358,8 +3520,20 @@ app.post("/stopped/send-message", async (req, res) => {
       .single();
 
     if (insertError) {
-      console.error("❌ Stopped message insert error:", insertError);
-      throw insertError;
+      // Put the item back so the operator can try again
+      await supabase.from("stopped_queue").insert(claimedRows[0]);
+      console.error("Stopped message insert error:", insertError);
+      return res.status(500).json({ error: "Could not send the message. Please try again." });
+    }
+
+    if (photo) {
+      await supabase.from("photo_sent_log").insert({
+        photo_id: photo.id,
+        conversation_id,
+        sent_by_operator_id: operator_id,
+        message_id: message.id,
+        sent_at: new Date().toISOString(),
+      });
     }
 
     console.log(`✅ Stopped message inserted: ${message.id}`);
@@ -3411,20 +3585,7 @@ app.post("/stopped/send-message", async (req, res) => {
       `🔄 Conversation ${conversation_id} stopped attempt #${attemptData}`,
     );
 
-    // ------------------------------------------------------------
-    // 4. Remove completed stopped queue item
-    // ------------------------------------------------------------
-    const { error: completeError } = await supabase
-      .from("stopped_queue")
-      .delete()
-      .eq("id", queue_id);
-
-    if (completeError) {
-      console.error("❌ Failed to remove stopped queue item:", completeError);
-      throw completeError;
-    }
-
-    console.log(`✅ Stopped queue item ${queue_id} completed`);
+    // (The stopped queue item was already removed by the claim above.)
 
     // ------------------------------------------------------------
     // 5. Return success
@@ -3460,7 +3621,9 @@ app.post("/stopped/release", async (req, res) => {
         assigned_at: null,
         expires_at: null,
       })
-      .eq("id", queue_id);
+      .eq("id", queue_id)
+      .eq("assigned_operator_id", req.operator.id)
+      .eq("status", "assigned");
 
     res.json({ success: true });
   } catch (err) {
