@@ -227,6 +227,14 @@ export function createProfileStudioRouter({ supabase, rateLimit, requireRole }) 
       if (draft.status === "approved") {
         return res.status(409).json({ error: "This profile is already approved." });
       }
+      // Waiting for review: locked, so the supervisor reviews exactly what
+      // was submitted. It opens again if a supervisor sends it back.
+      if (draft.status === "pending") {
+        return res.status(409).json({
+          error: "This profile is waiting for review, so it can't be edited. You can edit it if a supervisor sends it back.",
+          locked: true,
+        });
+      }
 
       const { profile, priv, errors } = validate(req.body);
       if (errors.length) return res.status(400).json({ error: errors[0], errors });
@@ -247,14 +255,19 @@ export function createProfileStudioRouter({ supabase, rateLimit, requireRole }) 
           updated_at: now,
         })
         .eq("id", draft.id)
-        .neq("status", "approved")
+        .eq("status", "rejected") // only a sent-back profile can be resubmitted
         .select()
-        .single();
+        .maybeSingle();
       if (error) {
         if (error.code === "23505") {
           return res.status(409).json({ error: "This username is already taken." });
         }
         throw error;
+      }
+      if (!data) {
+        return res.status(409).json({
+          error: "This profile changed while you were editing. Reload and try again.",
+        });
       }
       res.json({ draft: data });
     } catch (err) {
