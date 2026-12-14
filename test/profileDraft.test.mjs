@@ -42,3 +42,17 @@ t("private photos non-array ok", cleanPrivatePhotos(null, { storageBase: base })
 
 console.log(`profileDraft: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
+
+// ---- review note (send back) ----
+{
+  const { buildReviewNote } = await import("../src/lib/profileDraft.js");
+  const eq = (name, got, want) => {
+    if (got === want) console.log("review note ok:", name);
+    else { console.log("FAIL review note:", name, JSON.stringify(got)); process.exitCode = 1; }
+  };
+  eq("nothing", buildReviewNote([], "  "), null);
+  eq("reasons only", buildReviewNote(["photos", "bio"]), "Needs changes: Photos, Bio or about text.");
+  eq("note only", buildReviewNote(undefined, "Use a clearer photo"), "Use a clearer photo");
+  eq("both", buildReviewNote(["username"], "Too similar to Anna"), "Needs changes: Username.\nToo similar to Anna");
+  eq("unknown and duplicate reasons dropped", buildReviewNote(["x", "copy", "copy"]), "Needs changes: Looks copied or duplicate.");
+}

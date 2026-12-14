@@ -17,7 +17,7 @@
 //   GET  /manager/profile-drafts?status=pending|rejected|approved
 //   GET  /manager/profile-drafts/:id
 //   POST /manager/profile-drafts/:id/approve  { data?, private_photos? }
-//   POST /manager/profile-drafts/:id/reject   { note }
+//   POST /manager/profile-drafts/:id/reject   { reasons?, note? }
 
 import crypto from "crypto";
 import express from "express";
@@ -25,6 +25,7 @@ import {
   cleanProfile,
   cleanPrivatePhotos,
   validUsername,
+  buildReviewNote,
   PHOTO_EXTENSIONS,
   COUNTRIES,
 } from "../lib/profileDraft.js";
@@ -575,8 +576,8 @@ export function createProfileStudioRouter({ supabase, rateLimit, requireRole }) 
 
   router.post("/manager/profile-drafts/:id/reject", supervisorOnly, async (req, res) => {
     try {
-      const note = String(req.body?.note || "").trim().slice(0, 1000);
-      if (!note) return res.status(400).json({ error: "Tell the creator what to fix." });
+      // Reasons and note are both optional
+      const note = buildReviewNote(req.body?.reasons, req.body?.note);
 
       const now = new Date().toISOString();
       const { data, error } = await supabase

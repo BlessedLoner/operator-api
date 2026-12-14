@@ -195,3 +195,27 @@ export function cleanPrivatePhotos(input, { storageBase, keep } = {}) {
   }
   return { photos: [...new Set(list)].slice(0, cap), errors };
 }
+
+// Quick reasons a supervisor can tick when sending a profile back
+export const REJECT_REASONS = {
+  photos: "Photos",
+  bio: "Bio or about text",
+  username: "Username",
+  location: "Location",
+  details: "Age or details",
+  copy: "Looks copied or duplicate",
+};
+
+// Builds the note the creator sees: the ticked reasons, then any text.
+// Both are optional; returns null when there is nothing to say.
+export function buildReviewNote(reasons, note) {
+  const keys = Array.isArray(reasons) ? reasons : [];
+  const labels = [...new Set(keys)]
+    .filter((k) => Object.prototype.hasOwnProperty.call(REJECT_REASONS, k))
+    .map((k) => REJECT_REASONS[k]);
+  const text = String(note || "").trim().slice(0, 1000);
+  const parts = [];
+  if (labels.length) parts.push(`Needs changes: ${labels.join(", ")}.`);
+  if (text) parts.push(text);
+  return parts.length ? parts.join("\n") : null;
+}
