@@ -1794,45 +1794,6 @@ async function profilePhotoByUrl(fictionalProfileId, imageUrl) {
   return data?.[0] || null;
 }
 
-async function requeueIfUnanswered(conversationId, queueId, since) {
-  try {
-    let q = supabase
-      .from("messages")
-      .select("id")
-      .eq("conversation_id", conversationId)
-      .eq("sender_type", "real_user")
-      .eq("is_read", false)
-      .order("created_at", { ascending: false })
-      .limit(1);
-    if (since) q = q.gt("created_at", since);
-    const { data: unread } = await q;
-    if (!unread?.length) return;
-
-    const { data: open } = await supabase
-      .from("message_queue")
-      .select("id")
-      .eq("conversation_id", conversationId)
-      .in("status", ["pending", "assigned"])
-      .limit(1);
-    if (open?.length) return; // already waiting for an operator
-
-    await supabase
-      .from("message_queue")
-      .update({
-        status: "pending",
-        message_id: unread[0].id,
-        assigned_operator_id: null,
-        assigned_at: null,
-        expires_at: null,
-        conversation_assigned: false,
-      })
-      .eq("id", queueId)
-      .eq("status", "completed");
-  } catch (err) {
-    console.error("Requeue check error:", err.message);
-  }
-}
-
 // May this operator send into this conversation right now? Either they
 // hold it (regular or stopped work), or they sent a message in it in the
 // last few minutes (photos after a reply, outreach or poke message).
@@ -1866,6 +1827,43 @@ async function canSendInto(conversationId, operatorId) {
   ]);
   return !!(regular.data?.length || stopped.data?.length || recent.data?.length);
 }
+
+// Is this chat still the operator's to answer? The chat screen asks when it
+// opens, so a finished chat can't be reopened with the browser's Back
+// button (or a second tab) and answered again.
+app.get("/operator/hold-status", async (req, res) => {
+  try {
+    const queueId = String(req.query.queue_id || "");
+    if (!queueId) return res.status(400).json({ error: "Missing queue_id" });
+    const operatorId = req.operator.id;
+    const now = new Date().toISOString();
+    const [regular, stopped] = await Promise.all([
+      supabase
+        .from("message_queue")
+        .select("id, expires_at")
+        .eq("id", queueId)
+        .eq("assigned_operator_id", operatorId)
+        .eq("status", "assigned")
+        .gte("expires_at", now)
+        .limit(1),
+      supabase
+        .from("stopped_queue")
+        .select("id, expires_at")
+        .eq("id", queueId)
+        .eq("assigned_operator_id", operatorId)
+        .eq("status", "assigned")
+        .gte("expires_at", now)
+        .limit(1),
+    ]);
+    if (regular.error) throw regular.error;
+    if (stopped.error) throw stopped.error;
+    const row = regular.data?.[0] || stopped.data?.[0] || null;
+    res.json({ live: !!row, expires_at: row?.expires_at || null });
+  } catch (err) {
+    console.error("Hold status error:", err.message);
+    res.status(500).json({ error: "Could not check this chat." });
+  }
+});
 
 app.post("/operator/send-reply", async (req, res) => {
   try {
@@ -1959,6 +1957,7 @@ app.post("/operator/send-reply", async (req, res) => {
 
     // 6. Claim: close the hold in one step. Only one request (tab, device
     //    or double click) can win this; the others get "time ran out".
+    const claimedAt = new Date().toISOString();
     const { data: claimed, error: claimErr } = await supabase
       .from("message_queue")
       .update({ status: "completed", conversation_assigned: false })
@@ -2021,15 +2020,17 @@ app.post("/operator/send-reply", async (req, res) => {
       })
       .eq("id", conversation_id);
 
-    // Only the messages the operator was given count as answered; anything
-    // the member sent after the hold started stays unread for the next one
+    // Everything the member sent up to the reply was part of this hold (the
+    // chat shows new messages while the operator types), so one reply
+    // answers them all. Anything sent after the reply starts a new queue
+    // entry (database trigger) and stays unread for the next operator.
     await supabase
       .from("messages")
       .update({ is_read: true })
       .eq("conversation_id", conversation_id)
       .eq("sender_type", "real_user")
       .eq("is_read", false)
-      .lte("created_at", hold.assigned_at || message.created_at);
+      .lte("created_at", claimedAt);
 
     // Queue entries for the messages just answered (flagged when the hold
     // started) are done too, so they don't sit in the queue forever
@@ -2039,10 +2040,6 @@ app.post("/operator/send-reply", async (req, res) => {
       .eq("conversation_id", conversation_id)
       .eq("status", "pending")
       .eq("conversation_assigned", true);
-
-    // If the member wrote again while the operator was typing and nothing
-    // is queued for those messages, put the conversation back in the queue
-    await requeueIfUnanswered(conversation_id, queue_id, hold.assigned_at);
 
     res.json({ success: true, message });
   } catch (err) {
